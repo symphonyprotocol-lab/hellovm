@@ -144,15 +144,24 @@
 //! * App tasks are never created with `CLONE_FILES`, so each has an fd
 //!   table of its own, also those that share an address space. The fd is
 //!   in the table of one task only, and between steps 2 and 4 that task
-//!   only waits, is stopped, or executes the stub's instruction for K. It
-//!   cannot be forked meanwhile: K makes one injection at a time. Other
-//!   tasks run on, but cannot reach that table, the registers of the
-//!   injected calls, or the mapping before it exists.
+//!   only waits, is stopped, or executes the stub's instruction for K
+//!   (unless it is frozen, see below). It cannot be forked meanwhile: K
+//!   makes one injection at a time. Other tasks run on, but cannot reach
+//!   that table, the registers of the injected calls, or the mapping
+//!   before it exists.
 //! * The host has the task itself open the fd, while it waits. If a signal
 //!   ends the wait first, the `ioctl` fails and nothing is open; if a
 //!   signal interrupts the `ioctl`, the host withdraws the request or
 //!   returns its result. So its result is exact. A signal after it only
 //!   ends the notification early; steps 3 and 4 work from that stop.
+//! * Freezing the task (a paused container) between steps 2 and 3 also
+//!   ends its wait, but without a ptrace stop, so here the second rule
+//!   does not hold: once thawed, the task is back in app code with the fd
+//!   open, about to make its `mmap` again (see `app`, "Calls made again").
+//!   App code cannot cause this, and the fd cannot be used: even if
+//!   another thread changed the code meanwhile, every syscall of the task
+//!   waits for K or stops for it, and K lets none of them run. Step 3
+//!   kills the task if it does not find it at that `mmap`.
 //! * Should K die in between, `PTRACE_O_EXITKILL` kills the task. Until it
 //!   does, the filter has neither a listener nor a tracer and fails every
 //!   syscall with `ENOSYS`, so the fd cannot be used.

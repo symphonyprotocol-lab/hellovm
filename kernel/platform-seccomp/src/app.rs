@@ -35,6 +35,25 @@
 //! No notification is ever answered with "run it": the host executes a
 //! notified syscall only as "return this value".
 //!
+//! # Calls made again
+//!
+//! A wait for a notification can also end without a ptrace stop: freezing
+//! a task (a paused container, probably a suspended host too) ends it like
+//! a signal, but there is no signal to stop for. Once thawed, the task
+//! makes the same syscall again, with a new notification, while the core
+//! still handles the first one. To the core this is one call, so the
+//! platform never reports it twice:
+//!
+//! * The new notification of a [`State::Notified`] task, for the same
+//!   call (instruction, number and arguments), takes the place of the old
+//!   one. Any other call is a violation: the task did not stay at the call
+//!   the core handles (another thread changed its code).
+//! * An answer that finds the old one gone, and every conversion, sends
+//!   `SIGURG` unless the task has stopped already: it may be waiting for
+//!   the new notification, and no stop would come on its own. The task
+//!   must then still be at that call, interrupted in it or about to make
+//!   it again (`Regs::at_notified_syscall`).
+//!
 //! # Image files mapped at run time
 //!
 //! The app's `mmap` of a file is a notified call. If the core wants the
@@ -353,7 +372,7 @@ impl SeccompPlatform {
     /// is converted first (see the module documentation).
     fn stopped(&mut self, key: TaskKey) -> Result<(&mut Task, StopKind), PlatformError> {
         if matches!(self.task(key)?.state, State::Notified { .. }) {
-            self.convert(key, true)?;
+            self.convert(key)?;
         }
         let task = self.task(key)?;
         match task.state {
@@ -363,20 +382,26 @@ impl SeccompPlatform {
         }
     }
 
-    /// Brings a task waiting for its notification to a ptrace stop: sends
-    /// it `SIGURG` (unless `kick` is false: a signal already ended the
-    /// notification) and waits for the signal-delivery-stop, where it puts
-    /// the registers back as they were at the syscall.
-    fn convert(&mut self, key: TaskKey, kick: bool) -> Result<(), PlatformError> {
-        let task = self.task(key)?;
-        let pid = task.tracee.pid;
-        if kick {
-            // SAFETY: plain syscall; the pid names our unreaped tracee.
-            unsafe { libc::syscall(libc::SYS_tgkill, pid, pid, INTERRUPT_SIGNAL) };
-        }
-        // A task waiting in the host kernel can only stop for a signal (or
-        // end).
-        let stop = self.task(key)?.tracee.wait()?;
+    /// Brings a [`State::Notified`] task to a ptrace stop: sends it
+    /// `SIGURG`, unless a signal has already stopped it, and waits for the
+    /// signal-delivery-stop, where it puts the registers back as they were
+    /// at the syscall.
+    fn convert(&mut self, key: TaskKey) -> Result<(), PlatformError> {
+        let tracee = &mut self.task(key)?.tracee;
+        // A task at its notified syscall can only stop for a signal (or
+        // end). Without one it may never stop, even if its notification is
+        // gone: it may be waiting for a new one (see "Calls made again").
+        // If a signal is about to stop it, this one is either merged with
+        // that or causes a spurious interrupt later.
+        let stop = match tracee.try_wait()? {
+            Some(stop) => stop,
+            None => {
+                let pid = tracee.pid;
+                // SAFETY: plain syscall; the pid names our unreaped tracee.
+                unsafe { libc::syscall(libc::SYS_tgkill, pid, pid, INTERRUPT_SIGNAL) };
+                tracee.wait()?
+            }
+        };
         match stop {
             Stop::Signal(sig) if !is_fault(sig) => {
                 self.converted += 1;
@@ -394,20 +419,22 @@ impl SeccompPlatform {
     }
 
     /// At the signal-delivery-stop of task `key`, which was
-    /// [`State::Notified`]: the notification is gone; the task becomes a
-    /// task stopped at a signal, with the registers it had at the syscall.
+    /// [`State::Notified`]: the notification is gone; if the task is still
+    /// at that syscall, it becomes a task stopped at a signal, with the
+    /// registers it had there.
     fn interrupted_notification(&mut self, key: TaskKey) -> Result<(), PlatformError> {
         let task = self.task(key)?;
         let State::Notified { ip, nr, args, .. } = task.state else {
             unreachable!("only for notified tasks");
         };
         let mut regs = task.tracee.regs()?;
-        // The host left the syscall's number and arguments in place (it
-        // prepares a restart); anything else is not the stop we expect.
-        if regs.syscall() != (nr, args) {
+        // It must not have got past the syscall the core handles.
+        if !regs.at_notified_syscall(ip, nr, &args) {
             let what = format!(
-                "interrupted notification of syscall {nr} {args:#x?}: registers say {:?}",
-                regs.syscall()
+                "interrupted notification of syscall {nr} {args:#x?} before {ip:#x}: \
+                 registers say {:x?} at {:#x}",
+                regs.syscall(),
+                regs.pc()
             );
             return Err(self.violation(key, what));
         }
@@ -454,6 +481,14 @@ impl SeccompPlatform {
             .listener
             .as_ref()
             .is_some_and(|l| Rc::ptr_eq(l, listener));
+        // The call the core is handling, made again: the old notification
+        // is gone (a task waits for one at a time).
+        if let State::Notified { id, ip, nr, args } = &mut task.state {
+            if own && (*ip, *nr, *args) == (notif.ip, notif.nr, notif.args) {
+                *id = notif.id;
+                return Ok(None);
+            }
+        }
         if !own || !matches!(task.state, State::Running) {
             let what = format!(
                 "notification {} from a task that is {:?} (its own listener: {own})",
@@ -854,8 +889,8 @@ impl SeccompPlatform {
         }
         match task.state {
             State::Running => {}
-            // A signal ended the notification the core is handling (an
-            // interrupt sent while the task was still running): the task
+            // A signal stopped the task at the syscall the core is
+            // handling (an interrupt sent while it was still running): it
             // is now in a ptrace stop, still at that syscall for the core.
             State::Notified { .. } if matches!(stop, Stop::Signal(sig) if !is_fault(sig)) => {
                 self.converted += 1;
@@ -1310,10 +1345,11 @@ impl Platform for SeccompPlatform {
                         self.fast += 1;
                         return Ok(());
                     }
-                    // A signal ended the notification: its stop is coming.
-                    self.convert(key, false)?;
+                    // The notification is gone: a signal stops the task, or
+                    // it makes the call again.
+                    self.convert(key)?;
                 }
-                _ => self.convert(key, true)?,
+                _ => self.convert(key)?,
             }
         }
         let (task, kind) = self.stopped(key)?;
@@ -2379,6 +2415,152 @@ mod tests {
         p.resume(t, Resume::Return(3)).unwrap();
         let context = stop_spinning(&mut p, t);
         assert_eq!(ret_of(&context), 3);
+    }
+
+    /// What freezing and thawing task `t` (a paused container, a suspended
+    /// host) does to its wait for a notification: the wait ends without a
+    /// ptrace stop for the platform to see, and the task makes the same
+    /// syscall again. Here a signal ends the wait, and its stop is taken
+    /// behind the platform's back.
+    fn make_the_call_again(p: &mut SeccompPlatform, t: TaskKey) {
+        let tracee = &mut p.tasks.get_mut(&t).unwrap().tracee;
+        // SAFETY: plain syscall to our tracee.
+        unsafe { libc::syscall(libc::SYS_tgkill, tracee.pid, tracee.pid, INTERRUPT_SIGNAL) };
+        assert_eq!(tracee.wait().unwrap(), Stop::Signal(INTERRUPT_SIGNAL));
+        tracee.resume(Run::Cont, 0).unwrap();
+    }
+
+    fn notification_id(p: &SeccompPlatform, t: TaskKey) -> u64 {
+        match p.tasks[&t].state {
+            State::Notified { id, .. } => id,
+            ref state => panic!("{t} is {state:?}"),
+        }
+    }
+
+    /// A call made again while the core handles it is the same call: no
+    /// second event, and the answer goes to the new notification.
+    #[test]
+    fn a_call_made_again_is_not_a_second_one() {
+        let mut p = SeccompPlatform::new().unwrap();
+        let t = p.spawn().unwrap();
+        let spin = start_syscall(&mut p, t);
+        expect_syscall(&mut p, t);
+        for _ in 0..3 {
+            let id = notification_id(&p, t);
+            make_the_call_again(&mut p, t);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while notification_id(&p, t) == id {
+                assert!(Instant::now() < deadline, "no new notification");
+                assert_eq!(p.wait(Some(Duration::from_millis(50))).unwrap(), None);
+            }
+        }
+        p.resume(t, Resume::Return(21)).unwrap();
+        assert_eq!(p.fast_path_stats(), (1, 0));
+        let context = stop_spinning(&mut p, t);
+        assert_eq!((ret_of(&context), context.pc()), (21, spin));
+    }
+
+    /// The core acts on a call that is being made again before the
+    /// platform knows: wherever the task is by then (about to make the
+    /// call, or waiting for the new notification), an answer, a look at its
+    /// context and an injected syscall find it at that call, once.
+    #[test]
+    fn a_call_being_made_again_can_be_acted_on() {
+        for round in 0..60 {
+            let mut p = SeccompPlatform::new().unwrap();
+            let t = p.spawn().unwrap();
+            let spin = start_syscall(&mut p, t);
+            expect_syscall(&mut p, t);
+            make_the_call_again(&mut p, t);
+            if round % 2 == 0 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            match round % 3 {
+                0 => {}
+                1 => assert_eq!(p.context(t).unwrap().pc(), spin),
+                _ => {
+                    let page = p.address_space().page_size;
+                    p.map(t, 0x3000_0000, page, Prot::RW, Sharing::Private)
+                        .unwrap();
+                }
+            }
+            p.resume(t, Resume::Return(round)).unwrap();
+            let context = stop_spinning(&mut p, t);
+            assert_eq!((ret_of(&context), context.pc()), (round, spin));
+        }
+    }
+
+    /// A task that makes another call instead (another thread changed its
+    /// code meanwhile) is not at the call the core handles: it is killed.
+    #[test]
+    fn another_call_instead_of_the_same_one_is_a_violation() {
+        for platform_acts_first in [false, true] {
+            let mut p = SeccompPlatform::new().unwrap();
+            let t = p.spawn().unwrap();
+            let spin = start_syscall(&mut p, t);
+            expect_syscall(&mut p, t);
+            // The same instruction, with another first argument.
+            let tracee = &mut p.tasks.get_mut(&t).unwrap().tracee;
+            // SAFETY: plain syscall to our tracee.
+            unsafe { libc::syscall(libc::SYS_tgkill, tracee.pid, tracee.pid, INTERRUPT_SIGNAL) };
+            assert_eq!(tracee.wait().unwrap(), Stop::Signal(INTERRUPT_SIGNAL));
+            let mut regs = tracee.regs().unwrap();
+            let (nr, mut args) = regs.syscall();
+            args[0] ^= 1;
+            regs.interrupted_notification(spin);
+            regs.prepare_syscall(spin - SYSCALL_INSN_LEN, nr, args);
+            tracee.set_regs(&regs).unwrap();
+            tracee.resume(Run::Cont, 0).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            let result = if platform_acts_first {
+                p.context(t).map(drop)
+            } else {
+                p.wait(Some(Duration::from_secs(10))).map(drop)
+            };
+            assert!(
+                matches!(result, Err(PlatformError::Violation(_))),
+                "{platform_acts_first}: {result:?}"
+            );
+            assert_eq!(p.task_count(), 0);
+        }
+    }
+
+    /// The call is made again while the task has an image file open: the
+    /// file is mapped and closed all the same. Once the platform's
+    /// notification is gone, the file is not opened at all.
+    #[test]
+    fn a_mmap_made_again_leaves_no_fd() {
+        let page = sys::page_size();
+        let (file, contents) = image_file("again-map", 1);
+        let addr = 0x3000_0000;
+        for round in 0..20 {
+            let mut p = SeccompPlatform::new().unwrap();
+            let t = p.spawn().unwrap();
+            let spin = start_mmap(&mut p, t, 0x2000_0000, MAP_PRIVATE);
+            let open = round % 2 == 0;
+            let fd = open.then(|| p.hand_over(t, &file).unwrap());
+            make_the_call_again(&mut p, t);
+            if round % 4 < 2 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if let Some(fd) = fd {
+                p.map_fd(t, addr, page, Prot::READ, fd, 0).unwrap();
+                p.take_back(t, fd).unwrap();
+                let mut buf = vec![0; page as usize];
+                p.read(t, addr, &mut buf).unwrap();
+                assert_eq!(buf, contents);
+            } else {
+                assert!(matches!(
+                    p.map_file(t, addr, page, Prot::READ, &file, 0),
+                    Err(PlatformError::Host(_))
+                ));
+                p.map(t, addr, page, Prot::RW, Sharing::Private).unwrap();
+            }
+            assert_eq!(host_fds(&p, t), 0, "round {round}");
+            p.resume(t, Resume::Return(8)).unwrap();
+            let context = stop_spinning(&mut p, t);
+            assert_eq!((ret_of(&context), context.pc()), (8, spin));
+        }
     }
 
     #[test]

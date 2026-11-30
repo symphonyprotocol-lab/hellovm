@@ -39,7 +39,10 @@ and `clone` through a trusted stub page, with arguments the tracer wrote.
 When the core needs a notified thread in a ptrace stop after all (a
 signal to deliver, its context), the platform ends the notification with
 `SIGURG` and continues from the signal-delivery-stop with the registers
-the thread had at the syscall. `kernel/platform-seccomp/src/spawn.rs` is
+the thread had at the syscall. Pausing a container (the cgroup freezer)
+can end a notification too, without a stop; once resumed, the thread makes
+the same call again, and the platform treats it as the call the core is
+already handling, not as a new one. `kernel/platform-seccomp/src/spawn.rs` is
 the full argument for the ptrace side, including why an in-app stub was
 rejected; `src/app.rs` describes the fast path and the conversion, and
 `src/wake.rs` how the event loop waits for notifications, ptrace stops

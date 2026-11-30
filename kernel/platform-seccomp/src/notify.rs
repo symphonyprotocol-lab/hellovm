@@ -128,7 +128,8 @@ impl Listener {
     /// Completes notification `id` with `value` as the syscall's return
     /// value (`-errno` for errors). `false` when the notification is gone:
     /// its task was interrupted by a signal (it is then in, or about to be
-    /// in, a signal-delivery-stop) or killed.
+    /// in, a signal-delivery-stop), makes the call again (see `app`, "Calls
+    /// made again") or was killed.
     pub fn reply(&self, id: u64, value: i64) -> io::Result<bool> {
         let resp = sys::SeccompNotifResp {
             id,

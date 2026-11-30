@@ -64,11 +64,21 @@ impl Regs {
         self.x[..6].copy_from_slice(&args);
     }
 
-    /// At the signal-delivery-stop of a task whose notified syscall a
-    /// signal interrupted: makes the registers what they were when the
-    /// syscall was reported (as at a seccomp stop), `ip` being the
-    /// address after its `svc`. The host has already prepared the
-    /// restart (`pc` back on the `svc`, `x0` the first argument again).
+    /// At a signal-delivery-stop: whether the task is at notified syscall
+    /// `nr` with `args` (`ip` is the address after its `svc`) and has not
+    /// got past it. Either the signal interrupted the syscall, or the task
+    /// was about to make it again (see `app`, "Calls made again"). Both
+    /// look the same: the host prepares the restart of an interrupted
+    /// syscall (`pc` back on the `svc`, `x0` the first argument again)
+    /// before the stop.
+    pub fn at_notified_syscall(&self, ip: u64, nr: u64, args: &[u64; 6]) -> bool {
+        self.pc == ip.wrapping_sub(SYSCALL_INSN_LEN) && self.syscall() == (nr, *args)
+    }
+
+    /// Makes the registers of a task that is
+    /// [at its notified syscall](Regs::at_notified_syscall) what they were
+    /// when the syscall was reported (as at a seccomp stop), `ip` being
+    /// the address after its `svc`.
     pub fn interrupted_notification(&mut self, ip: u64) {
         self.pc = ip;
     }
@@ -243,11 +253,27 @@ impl Regs {
         [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9] = args;
     }
 
-    /// At the signal-delivery-stop of a task whose notified syscall a
-    /// signal interrupted: makes the registers what they were when the
-    /// syscall was reported (as at a seccomp stop: `rax` is `-ENOSYS`),
-    /// `ip` being the address after its `syscall`. The host has put
-    /// `-ERESTARTSYS` in `rax` and would rewind the task when it resumes
+    /// At a signal-delivery-stop: whether the task is at notified syscall
+    /// `nr` with `args` (`ip` is the address after its `syscall`) and has
+    /// not got past it. Either the signal interrupted the syscall: the
+    /// host has put a restart code in `rax`, `orig_rax` is still the
+    /// syscall number, and the host has not rewound the task yet. Or the
+    /// task was about to make it again (see `app`, "Calls made again"):
+    /// `rip` is on the `syscall` and `rax` the syscall number, whatever
+    /// `orig_rax` is (-1 if the task was back in user mode).
+    pub fn at_notified_syscall(&self, ip: u64, nr: u64, args: &[u64; 6]) -> bool {
+        let interrupted = self.rip == ip
+            && self.orig_rax == nr
+            && crate::sys::RESTART_ERRNOS.contains(&(self.rax as i64).wrapping_neg());
+        let again = self.rip == ip.wrapping_sub(SYSCALL_INSN_LEN) && self.rax == nr;
+        (interrupted || again) && self.syscall().1 == *args
+    }
+
+    /// Makes the registers of a task that is
+    /// [at its notified syscall](Regs::at_notified_syscall) what they were
+    /// when the syscall was reported (as at a seccomp stop: `rax` is
+    /// `-ENOSYS`), `ip` being the address after its `syscall`. After an
+    /// interrupted one the host would rewind the task when it resumes
     /// (`orig_rax` is still the syscall number): `orig_rax` = -1 stops
     /// that, so the task resumes exactly with these registers.
     pub fn interrupted_notification(&mut self, ip: u64) {
