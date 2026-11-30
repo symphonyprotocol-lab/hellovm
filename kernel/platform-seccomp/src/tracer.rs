@@ -125,11 +125,20 @@ impl Tracee {
 
     /// Blocks until the tracee stops or ends.
     pub fn wait(&mut self) -> io::Result<Stop> {
+        Ok(self.wait_for(false)?.expect("blocking wait"))
+    }
+
+    /// Its next stop if that has already come. Never blocks.
+    pub fn try_wait(&mut self) -> io::Result<Option<Stop>> {
+        self.wait_for(true)
+    }
+
+    fn wait_for(&mut self, nohang: bool) -> io::Result<Option<Stop>> {
         if self.reaped {
             return Err(io::Error::other("the app process is already reaped"));
         }
-        let (_, stop) = waitpid(self.pid, false)?.expect("blocking wait");
-        if stop.ended() {
+        let stop = waitpid(self.pid, nohang)?.map(|(_, stop)| stop);
+        if stop.is_some_and(Stop::ended) {
             self.reaped = true;
         }
         Ok(stop)
