@@ -5,11 +5,17 @@
 //!
 //! A notified syscall waits in the host kernel until the listener answers
 //! it with a return value ([`Listener::reply`]). The answer never lets the
-//! syscall run (no `SECCOMP_USER_NOTIF_FLAG_CONTINUE`, no fd injection), so
-//! the host only ever executes it as "return this value".
+//! syscall run (no `SECCOMP_USER_NOTIF_FLAG_CONTINUE`), so the host only
+//! ever executes it as "return this value".
+//!
+//! While a task waits, [`Listener::add_fd`] can open one of the kernel
+//! process's files in it. The platform does that for one purpose, mapping
+//! an image file into the task, and closes it again before the task runs
+//! app code (see `spawn`, "Image files mapped at run time"). It is not an
+//! answer: the notification stays pending.
 
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
 use crate::sys;
 
@@ -81,6 +87,40 @@ impl Listener {
                 Some(libc::EINTR) => notif = sys::SeccompNotif::default(),
                 Some(libc::ENOENT) => return Ok(None),
                 _ => return Err(err),
+            }
+        }
+    }
+
+    /// Opens `file` (close-on-exec) in the task that waits for the answer
+    /// to notification `id`, which has been received, and returns its
+    /// number there, the lowest free one. An error means the task did not
+    /// get it: the host had it open the fd itself, so when a signal ends
+    /// its wait first the call fails, and when a signal interrupts this
+    /// call the host either withdraws the request or returns its result.
+    /// Needs Linux 5.9 (`EINVAL` before).
+    pub fn add_fd(&self, id: u64, file: BorrowedFd<'_>) -> io::Result<RawFd> {
+        let request = sys::SeccompNotifAddfd {
+            id,
+            flags: 0,
+            srcfd: file.as_raw_fd() as u32,
+            newfd: 0,
+            newfd_flags: libc::O_CLOEXEC as u32,
+        };
+        loop {
+            // SAFETY: ADDFD reads one `struct seccomp_notif_addfd`.
+            let ret = unsafe {
+                libc::ioctl(
+                    self.fd.as_raw_fd(),
+                    sys::SECCOMP_IOCTL_NOTIF_ADDFD as _,
+                    &request as *const sys::SeccompNotifAddfd,
+                )
+            };
+            if ret >= 0 {
+                return Ok(ret);
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EINTR) {
+                return Err(err);
             }
         }
     }

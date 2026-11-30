@@ -3,14 +3,16 @@
 //!
 //! The core decides every address. The platform only carries out the
 //! resulting page-level operations through [`AddressSpace`]: map zeroed
-//! memory, unmap, change protection. File-backed private mappings made with
-//! `mmap` are anonymous memory filled with the file's contents (there is no
-//! host file to map: the file may live in the in-memory layer, and on KVM
-//! there is no host `mmap` at all). So every process pays for every file it
-//! maps this way, the shared libraries the dynamic loader maps included.
-//! The executable and its program interpreter are the exception where the
-//! platform can map host files: `execve` maps their unmodified image files
-//! (see [`crate::elf::load_from`]).
+//! memory, unmap, change protection. A file mapping is normally anonymous
+//! memory filled with the file's contents (there may be no host file to
+//! map: the file can live in the in-memory layer, and on KVM there is no
+//! host `mmap` at all), so every process pays for every file it maps.
+//! Where the platform can map host files, unmodified image files are the
+//! exception: their whole pages are mapped from the host file, always
+//! private and copy-on-write, so the app sees what a copy would show it.
+//! `execve` does this for the executable and its program interpreter
+//! ([`crate::elf::load_from`]), `mmap` for everything else, the shared
+//! libraries the dynamic loader maps above all ([`Mm::mmap_image`]).
 //!
 //! Shared anonymous mappings (`MAP_SHARED | MAP_ANONYMOUS`) are shared with
 //! the processes that inherit them through `fork`, as on Linux. Shared
@@ -20,6 +22,7 @@
 //! shared with other processes.
 
 use std::collections::BTreeMap;
+use std::fs::File;
 
 use crate::errno::{Errno, SysResult, EEXIST, EFAULT, EINVAL, ENOMEM};
 use crate::platform::{AddressSpace, AddressSpaceInfo, AppMemory, GuestAddr, Prot, Sharing};
@@ -57,7 +60,8 @@ pub enum VmaKind {
     Anonymous,
     /// Shared anonymous memory (`MAP_SHARED | MAP_ANONYMOUS`).
     Shared,
-    /// A private copy of a file.
+    /// A private copy of a file (the host's copy of it, until written,
+    /// where the platform maps image files).
     File,
     /// Used by the platform; never touched by the core.
     Reserved,
@@ -373,6 +377,104 @@ impl Mm {
         flags: u64,
         contents: Option<&[u8]>,
     ) -> SysResult<GuestAddr> {
+        let (addr, len, prot) = self.place(addr, len, prot, flags)?;
+        match contents {
+            None => {
+                let kind = if flags & MAP_TYPE == MAP_PRIVATE {
+                    VmaKind::Anonymous
+                } else {
+                    VmaKind::Shared
+                };
+                self.map_fixed(space, addr, len, prot, kind)?
+            }
+            Some(data) => self.map_copy(space, addr, len, prot, data)?,
+        }
+        Ok(addr)
+    }
+
+    /// `mmap(2)` of an image file the platform may map
+    /// ([`Platform::maps_files`](crate::platform::Platform::maps_files)):
+    /// `whole` bytes of `file` from `offset` (whole pages inside the file)
+    /// are mapped from it, and the rest of the mapping is a copy of `tail`,
+    /// the file's data after them, and zeros. `None` when the platform did
+    /// not map the file; nothing the app sees is changed yet except, with
+    /// `MAP_FIXED`, what it had there, and the caller copies instead.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mmap_image<P: AddressSpace + AppMemory + ?Sized>(
+        &mut self,
+        space: &mut P,
+        addr: GuestAddr,
+        len: u64,
+        prot: u64,
+        flags: u64,
+        (file, offset, whole): (&File, u64, u64),
+        tail: &[u8],
+    ) -> SysResult<Option<GuestAddr>> {
+        let (addr, len, prot) = self.place(addr, len, prot, flags)?;
+        debug_assert!(whole > 0 && whole <= len && whole.is_multiple_of(self.page_size));
+        // First: it only works on a task nothing was done to yet.
+        if let Err(err) = space.map_file(addr, whole, prot, file, offset) {
+            log::debug!("mapping {addr:#x}+{whole:#x} from an image file failed: {err}");
+            return Ok(None);
+        }
+        self.vmas.insert(Vma {
+            start: addr,
+            end: addr + whole,
+            prot,
+            kind: VmaKind::File,
+            zero: false,
+        });
+        if whole < len {
+            if let Err(err) = self.map_copy(space, addr + whole, len - whole, prot, tail) {
+                let _ = self.unmap_range(space, addr, addr + len);
+                return Err(err);
+            }
+            // One mapping for the app.
+            self.vmas.insert(Vma {
+                start: addr,
+                end: addr + len,
+                prot,
+                kind: VmaKind::File,
+                zero: false,
+            });
+        }
+        Ok(Some(addr))
+    }
+
+    /// Maps `addr..addr + len` as a copy of `data`, and zeros after it.
+    fn map_copy<P: AddressSpace + AppMemory + ?Sized>(
+        &mut self,
+        space: &mut P,
+        addr: GuestAddr,
+        len: u64,
+        prot: Prot,
+        data: &[u8],
+    ) -> SysResult<()> {
+        self.map_fixed(space, addr, len, Prot::RW, VmaKind::File)?;
+        let data = &data[..data.len().min(len as usize)];
+        if let Err(err) = space.write(addr, data) {
+            log::warn!("filling a file mapping failed: {err}");
+            let _ = self.unmap_range(space, addr, addr + len);
+            return Err(Errno(ENOMEM));
+        }
+        if prot != Prot::RW {
+            space
+                .protect(addr, len, prot)
+                .map_err(platform_failed("protect"))?;
+            self.vmas.set_prot(addr, addr + len, prot);
+        }
+        Ok(())
+    }
+
+    /// Checks the arguments of `mmap(2)` and chooses the address: where
+    /// the mapping goes, its length in whole pages and its protection.
+    fn place(
+        &self,
+        addr: GuestAddr,
+        len: u64,
+        prot: u64,
+        flags: u64,
+    ) -> SysResult<(GuestAddr, u64, Prot)> {
         if len == 0 || prot & !(Prot::ALL.0 as u64) != 0 {
             return Err(Errno(EINVAL));
         }
@@ -400,32 +502,7 @@ impl Mm {
         } else {
             self.pick_address(addr, len)?
         };
-        match contents {
-            None => {
-                let kind = if flags & MAP_TYPE == MAP_PRIVATE {
-                    VmaKind::Anonymous
-                } else {
-                    VmaKind::Shared
-                };
-                self.map_fixed(space, addr, len, prot, kind)?
-            }
-            Some(data) => {
-                self.map_fixed(space, addr, len, Prot::RW, VmaKind::File)?;
-                let data = &data[..data.len().min(len as usize)];
-                if let Err(err) = space.write(addr, data) {
-                    log::warn!("filling a file mapping failed: {err}");
-                    let _ = self.unmap_range(space, addr, addr + len);
-                    return Err(Errno(ENOMEM));
-                }
-                if prot != Prot::RW {
-                    space
-                        .protect(addr, len, prot)
-                        .map_err(platform_failed("protect"))?;
-                    self.vmas.set_prot(addr, addr + len, prot);
-                }
-            }
-        }
-        Ok(addr)
+        Ok((addr, len, prot))
     }
 
     /// Unmaps every non-reserved area inside `start..end`; holes and

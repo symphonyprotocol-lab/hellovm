@@ -224,7 +224,7 @@ pub(crate) fn load_program<H: Host + ?Sized, P: Platform + ?Sized>(
         let parsed = elf::parse(&file, arch).map_err(LoadError::elf)?;
         break (file, ino, parsed);
     };
-    let map_files = plat.maps_files();
+    let map_files = plat.maps_files(None);
     let host_exe = map_files
         .then(|| host_file(host, vfs, ino, &file))
         .flatten();

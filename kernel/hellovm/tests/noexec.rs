@@ -6,32 +6,18 @@
 
 mod common;
 
-use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
 
 use common::TempDir;
 use hellovm_test_guest as guest;
 
-/// Whether `dir` is a `noexec` mount point that anyone may write to.
-fn is_noexec(dir: &str) -> bool {
-    let mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
-    // The last mount on a path is the one in effect.
-    let noexec = mounts
-        .lines()
-        .map(|line| line.split_whitespace().collect::<Vec<_>>())
-        .rfind(|fields| fields[1] == dir)
-        .is_some_and(|fields| fields[3].split(',').any(|o| o == "noexec"));
-    noexec && fs::metadata(dir).is_ok_and(|m| m.mode() & 0o002 != 0)
-}
-
 #[test]
 fn programs_run_from_an_image_on_a_noexec_mount() {
     let Some(busybox) = common::require_busybox("the noexec test") else {
         return;
     };
-    let Some(dir) = ["/dev/shm", "/run/lock"].into_iter().find(|d| is_noexec(d)) else {
+    let Some(dir) = common::noexec_dir() else {
         println!("no writable noexec mount on this host: nothing to test");
         return;
     };

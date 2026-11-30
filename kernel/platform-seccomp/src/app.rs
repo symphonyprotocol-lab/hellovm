@@ -34,6 +34,15 @@
 //!
 //! No notification is ever answered with "run it": the host executes a
 //! notified syscall only as "return this value".
+//!
+//! # Image files mapped at run time
+//!
+//! The app's `mmap` of a file is a notified call. If the core wants the
+//! image file itself mapped ([`Platform::map_file`]), the platform opens
+//! it in the waiting task (`Listener::add_fd`), converts the task, injects
+//! `mmap` and `close`, and kills the task if the `close` did not work.
+//! `spawn` has the argument why this is safe ("Image files mapped at run
+//! time").
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -158,6 +167,11 @@ pub struct SeccompPlatform {
     snapshots: Option<Snapshots>,
     /// Whether new app processes get the notification fast path.
     notify: bool,
+    /// Whether image files are mapped at all (or copied).
+    map_files: bool,
+    /// Whether the host can open a file in a notified task (Linux 5.9),
+    /// as far as we know.
+    add_fd: bool,
     /// The listeners of the live tasks' filters, by fd.
     listeners: HashMap<RawFd, Rc<Listener>>,
     /// Listeners the last `ppoll` found readable.
@@ -169,6 +183,8 @@ pub struct SeccompPlatform {
     /// Injected syscalls that replaced a pending app syscall (diagnostics
     /// and tests).
     in_place: u64,
+    /// Image files mapped into running processes (diagnostics and tests).
+    handed_over: u64,
     event_loop: wake::Loop,
     /// The waker wake-up count [`Platform::wait`] last reported.
     wakes_seen: u32,
@@ -218,11 +234,14 @@ impl SeccompPlatform {
             nr_close: number(Sysno::Close),
             snapshots: None,
             notify: std::env::var_os("HELLOVM_SECCOMP_NOTIF").is_none_or(|v| v != "0"),
+            map_files: std::env::var_os("HELLOVM_SECCOMP_MAP_FILES").is_none_or(|v| v != "0"),
+            add_fd: true,
             listeners: HashMap::new(),
             ready: Vec::new(),
             fast: 0,
             converted: 0,
             in_place: 0,
+            handed_over: 0,
             wakes_seen: event_loop.wakes(),
             event_loop,
             _not_send: PhantomData,
@@ -302,6 +321,11 @@ impl SeccompPlatform {
     /// How many injected syscalls replaced the app's pending one.
     pub fn in_place_injections(&self) -> u64 {
         self.in_place
+    }
+
+    /// How many image files were mapped into processes already running.
+    pub fn handed_over_files(&self) -> u64 {
+        self.handed_over
     }
 
     /// Turns the fast path off for app processes spawned from now on (for
@@ -528,7 +552,8 @@ impl SeccompPlatform {
         let profile = profile::host_profile()?;
         // SAFETY: the profile's stub memfd lives as long as the process.
         let stub_fd = unsafe { BorrowedFd::borrow_raw(profile.stub_fd()) };
-        let spawned = spawn::spawn(self.arch, stub_fd, keep, self.notify)?;
+        let file_mmap = self.map_files && self.add_fd;
+        let spawned = spawn::spawn(self.arch, stub_fd, keep, self.notify, file_mmap)?;
         let listener = spawned.listener.map(|fd| {
             let listener = Rc::new(Listener::new(fd));
             self.listeners
@@ -595,7 +620,7 @@ impl SeccompPlatform {
         nr: u64,
         args: [u64; 6],
     ) -> Result<(i64, Option<libc::pid_t>), PlatformError> {
-        let rewritable = self.rewritable(nr);
+        let rewritable = self.rewritable(nr, &args);
         let (task, kind) = self.stopped(key)?;
         if kind == StopKind::Seccomp && rewritable && !in_vsyscall_page(task.regs.pc()) {
             // The app's own syscall has not run: make it the injected one
@@ -666,17 +691,15 @@ impl SeccompPlatform {
     /// must stop it for the tracer again, which then lets it through (a
     /// `SECCOMP_RET_TRACE` on that re-run is "allowed"). That holds for
     /// every number the trace-only filter sees and, with the notification
-    /// filter, for the numbers it traces: `mmap`, `munmap`, `mprotect`
-    /// and `clone` are among them (`close`, which only a thaw injects, is
-    /// not).
-    fn rewritable(&self, nr: u64) -> bool {
-        [
-            self.nr_mmap,
-            self.nr_munmap,
-            self.nr_mprotect,
-            self.nr_clone,
-        ]
-        .contains(&nr)
+    /// filter, for what it traces: `munmap`, `mprotect`, `clone` and the
+    /// `mmap` of anonymous memory are among it. `close` and the `mmap` of
+    /// a file are not: the task would wait for a notification nobody
+    /// answers.
+    fn rewritable(&self, nr: u64, args: &[u64; 6]) -> bool {
+        if nr == self.nr_mmap {
+            return args[3] & MAP_ANONYMOUS != 0;
+        }
+        [self.nr_munmap, self.nr_mprotect, self.nr_clone].contains(&nr)
     }
 
     /// After an injected syscall was let run: waits for its exit stop (and
@@ -747,6 +770,65 @@ impl SeccompPlatform {
             )));
         }
         Ok(ret)
+    }
+
+    /// Maps `fd`, open in task `key`, into it: private, copy-on-write.
+    fn map_fd(
+        &mut self,
+        key: TaskKey,
+        addr: GuestAddr,
+        len: u64,
+        prot: Prot,
+        fd: RawFd,
+        offset: u64,
+    ) -> Result<(), PlatformError> {
+        let flags = MAP_PRIVATE | MAP_FIXED;
+        let prot = u64::from(prot.0 & Prot::ALL.0);
+        let args = [addr, len, prot, flags, fd as u64, offset];
+        let ret = self.checked_inject(key, "mmap of an image file", self.nr_mmap, args)?;
+        if ret as u64 != addr {
+            return Err(self.violation(key, format!("mmap returned {ret:#x}, not {addr:#x}")));
+        }
+        Ok(())
+    }
+
+    /// Opens `file` in task `key`, which waits for a notification, and
+    /// returns its number there. The caller must [`Self::take_back`] it
+    /// before the task resumes. After an error the task does not have it.
+    fn hand_over(&mut self, key: TaskKey, file: &File) -> Result<RawFd, PlatformError> {
+        let task = self.task(key)?;
+        let (&State::Notified { id, .. }, Some(listener)) = (&task.state, &task.listener) else {
+            return Err(PlatformError::Unsupported("a file not handed to the task"));
+        };
+        let listener = Rc::clone(listener);
+        match listener.add_fd(id, file.as_fd()) {
+            // The lowest free number: the task had no fd open.
+            Ok(0) => {
+                self.handed_over += 1;
+                Ok(0)
+            }
+            Ok(fd) => Err(self.violation(key, format!("an app process had fds open ({fd})"))),
+            Err(err) => {
+                if err.raw_os_error() == Some(libc::EINVAL) {
+                    log::debug!("the host cannot open files in app processes (Linux 5.9 can)");
+                    self.add_fd = false;
+                }
+                Err(err.into())
+            }
+        }
+    }
+
+    /// Closes `fd`, which [`Self::hand_over`] opened in task `key`. A task
+    /// that keeps it must not run again, so it is killed.
+    fn take_back(&mut self, key: TaskKey, fd: RawFd) -> Result<(), PlatformError> {
+        let args = [fd as u64, 0, 0, 0, 0, 0];
+        let closed = self.checked_inject(key, "close of an image file", self.nr_close, args);
+        match closed {
+            Err(err) if self.tasks.contains_key(&key) => {
+                Err(self.violation(key, format!("an app process keeps an fd: {err}")))
+            }
+            closed => closed.map(drop),
+        }
     }
 
     /// Turns a stop of a running task into the event the core sees.
@@ -1119,8 +1201,14 @@ impl Platform for SeccompPlatform {
         Ok(key)
     }
 
-    fn maps_files(&self) -> bool {
-        true
+    fn maps_files(&self, task: Option<TaskKey>) -> bool {
+        self.map_files
+            && task.is_none_or(|key| {
+                self.add_fd
+                    && self.tasks.get(&key).is_some_and(|t| {
+                        t.listener.is_some() && matches!(t.state, State::Notified { .. })
+                    })
+            })
     }
 
     fn release_files(&mut self, key: TaskKey) -> Result<(), PlatformError> {
@@ -1355,21 +1443,22 @@ impl Platform for SeccompPlatform {
         offset: u64,
     ) -> Result<(), PlatformError> {
         self.check_range(addr, len)?;
-        let fd = file.as_raw_fd();
-        if !self.task(key)?.files.contains(&fd) {
-            return Err(PlatformError::Unsupported("a file not handed to the task"));
-        }
         if !offset.is_multiple_of(self.info.page_size) {
             return Err(PlatformError::BadAddress { addr, len: 0 });
         }
-        let flags = MAP_PRIVATE | MAP_FIXED;
-        let prot = u64::from(prot.0 & Prot::ALL.0);
-        let args = [addr, len, prot, flags, fd as u64, offset];
-        let ret = self.checked_inject(key, "mmap of an image file", self.nr_mmap, args)?;
-        if ret as u64 != addr {
-            return Err(self.violation(key, format!("mmap returned {ret:#x}, not {addr:#x}")));
+        // Handed over at spawn, and still open in the task?
+        let fd = file.as_raw_fd();
+        if self.task(key)?.files.contains(&fd) {
+            return self.map_fd(key, addr, len, prot, fd, offset);
         }
-        Ok(())
+        let fd = self.hand_over(key, file)?;
+        let mapped = self.map_fd(key, addr, len, prot, fd, offset);
+        // Whatever became of the mapping. (A task that is gone took the
+        // fd with it.)
+        if self.tasks.contains_key(&key) {
+            self.take_back(key, fd)?;
+        }
+        mapped
     }
 
     fn unmap(&mut self, key: TaskKey, addr: GuestAddr, len: u64) -> Result<(), PlatformError> {
@@ -1571,6 +1660,254 @@ mod tests {
         assert_eq!(&buf[..7], b"private");
         assert_eq!(std::fs::read(&path).unwrap(), contents);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Starts `t` at the code of [`syscall_then_spin`] (at `addr`) with a
+    /// call `mmap(0, 0, 0, flags, 5, 0)`, waits for it, and returns the
+    /// address of the loop after it.
+    fn start_mmap(p: &mut SeccompPlatform, t: TaskKey, addr: u64, flags: u64) -> u64 {
+        let spin = syscall_then_spin(p, t, addr);
+        call_mmap(p, t, addr, flags);
+        spin
+    }
+
+    fn call_mmap(p: &mut SeccompPlatform, t: TaskKey, pc: u64, flags: u64) {
+        let nr = p.arch().syscall_nr(Sysno::Mmap).unwrap();
+        let mut context = p.context(t).unwrap();
+        context.set_pc(pc);
+        match &mut context {
+            Context::Aarch64(c) => {
+                c.x[8] = nr;
+                c.x[..6].copy_from_slice(&[0, 0, 0, flags, 5, 0]);
+            }
+            Context::X86_64(c) => {
+                c.rax = nr;
+                [c.rdi, c.rsi, c.rdx, c.r10, c.r8, c.r9] = [0, 0, 0, flags, 5, 0];
+            }
+        }
+        p.set_context(t, &context).unwrap();
+        p.resume(t, Resume::Continue).unwrap();
+        match next_event(p) {
+            Event {
+                task,
+                trap: Trap::Syscall(trap),
+            } if task == t && trap.nr == nr && trap.args[3] == flags => {}
+            other => panic!("expected the mmap of {t}, got {other:?}"),
+        }
+    }
+
+    fn host_fds(p: &SeccompPlatform, key: TaskKey) -> usize {
+        std::fs::read_dir(format!("/proc/{}/fd", p.host_pid(key).unwrap()))
+            .unwrap()
+            .count()
+    }
+
+    /// An image file of `pages` pages (already unlinked) and its contents.
+    fn image_file(name: &str, pages: u64) -> (File, Vec<u8>) {
+        let path = std::env::temp_dir().join(format!("hellovm-{name}-{}", std::process::id()));
+        let contents: Vec<u8> = (0..pages * sys::page_size())
+            .map(|i| (i % 251) as u8)
+            .collect();
+        std::fs::write(&path, &contents).unwrap();
+        let file = File::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        (file, contents)
+    }
+
+    /// The app's own `mmap` of a file waits for a notification; the
+    /// platform maps the file during it, in a process with a second task
+    /// that shares the memory, and no task has an fd before or after.
+    #[test]
+    fn an_image_file_is_mapped_into_a_running_process() {
+        let page = sys::page_size();
+        let (file, contents) = image_file("run-time-map", 3);
+        let mut p = SeccompPlatform::new().unwrap();
+        let t = p.spawn().unwrap();
+        let code = 0x2000_0000;
+        let spin = syscall_then_spin(&mut p, t, code);
+        // Another thread of the process, running all along.
+        let other = p.clone_task(t, true).unwrap();
+        let mut context = p.context(other).unwrap();
+        context.set_pc(spin);
+        p.set_context(other, &context).unwrap();
+        p.resume(other, Resume::Continue).unwrap();
+        assert!(!p.maps_files(Some(t)), "not waiting for a notification");
+        assert!(matches!(
+            p.map_file(t, 0x3000_0000, page, Prot::READ, &file, 0),
+            Err(PlatformError::Unsupported(_))
+        ));
+        for round in 0..3u64 {
+            call_mmap(&mut p, t, code, MAP_PRIVATE);
+            assert!(p.is_notified(t) && p.maps_files(Some(t)));
+            let addr = 0x3000_0000 + round * 0x10_0000;
+            p.map_file(t, addr, 2 * page, Prot::READ, &file, page)
+                .unwrap();
+            assert_eq!(p.handed_over_files(), round + 1);
+            assert_eq!((host_fds(&p, t), host_fds(&p, other)), (0, 0));
+            assert!(!p.maps_files(Some(t)), "only once per call");
+            let mut buf = vec![0; 2 * page as usize];
+            p.read(other, addr, &mut buf).unwrap();
+            assert_eq!(buf, contents[page as usize..]);
+            // Copy-on-write.
+            p.protect(t, addr, page, Prot::RW).unwrap();
+            p.write(t, addr, b"private").unwrap();
+            let mut on_host = [0; 7];
+            std::os::unix::fs::FileExt::read_exact_at(&file, &mut on_host, page).unwrap();
+            assert_eq!(on_host, contents[page as usize..page as usize + 7]);
+            // The call ends like any other.
+            p.resume(t, Resume::Return(addr as i64)).unwrap();
+            let context = stop_spinning(&mut p, t);
+            assert_eq!(ret_of(&context) as u64, addr);
+            assert_eq!(context.pc(), spin);
+        }
+    }
+
+    /// A range the platform refuses, an offset inside a page or one the
+    /// host refuses: an error, and the task, which is alive and has no fd,
+    /// can still get a copy.
+    #[test]
+    fn a_file_that_cannot_be_mapped_leaves_no_fd() {
+        let page = sys::page_size();
+        let mut p = SeccompPlatform::new().unwrap();
+        let t = p.spawn().unwrap();
+        let spin = start_mmap(&mut p, t, 0x2000_0000, MAP_PRIVATE);
+        let (file, _) = image_file("bad-map", 1);
+        let addr = 0x3000_0000;
+        for (addr, offset) in [(stub::STUB_BASE, 0), (addr, 1)] {
+            assert!(p
+                .map_file(t, addr, page, Prot::READ, &file, offset)
+                .is_err());
+            assert!(p.is_notified(t), "refused before anything was done");
+        }
+        // The host cannot map a directory: the `mmap` fails after the fd
+        // is open in the task.
+        let dir = File::open("/").unwrap();
+        assert!(matches!(
+            p.map_file(t, addr, page, Prot::READ, &dir, 0),
+            Err(PlatformError::Host(_))
+        ));
+        assert_eq!((p.handed_over_files(), host_fds(&p, t)), (1, 0));
+        p.map(t, addr, page, Prot::RW, Sharing::Private).unwrap();
+        p.resume(t, Resume::Return(1)).unwrap();
+        let context = stop_spinning(&mut p, t);
+        assert_eq!((ret_of(&context), context.pc()), (1, spin));
+    }
+
+    /// A signal that ends the notification before, or pends during, the
+    /// hand-over: the file is mapped or it is not, the task never keeps
+    /// the fd, and the call still returns what the core says.
+    #[test]
+    fn a_signal_during_a_hand_over_leaves_no_fd() {
+        let page = sys::page_size();
+        let (file, contents) = image_file("signal-map", 1);
+        let (mut mapped, mut refused) = (0, 0);
+        for round in 0..60 {
+            let mut p = SeccompPlatform::new().unwrap();
+            let t = p.spawn().unwrap();
+            let spin = start_mmap(&mut p, t, 0x2000_0000, MAP_PRIVATE);
+            p.interrupt(t).unwrap();
+            if round % 3 == 0 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let addr = 0x3000_0000;
+            match p.map_file(t, addr, page, Prot::READ, &file, 0) {
+                Ok(()) => {
+                    mapped += 1;
+                    let mut buf = vec![0; page as usize];
+                    p.read(t, addr, &mut buf).unwrap();
+                    assert_eq!(buf, contents);
+                }
+                Err(PlatformError::Host(_)) => {
+                    refused += 1;
+                    p.map(t, addr, page, Prot::RW, Sharing::Private).unwrap();
+                }
+                Err(err) => panic!("round {round}: {err}"),
+            }
+            assert_eq!(host_fds(&p, t), 0, "round {round}");
+            p.resume(t, Resume::Return(7)).unwrap();
+            let context = stop_spinning(&mut p, t);
+            assert_eq!((ret_of(&context), context.pc()), (7, spin));
+        }
+        println!("hand-over against a signal: {mapped} mapped, {refused} refused");
+        assert!(refused > 0, "the signal never came first");
+    }
+
+    /// A signal that comes when the task already has the fd: it ends the
+    /// notification, and the platform maps and closes from that stop.
+    #[test]
+    fn a_signal_after_the_fd_is_open_changes_nothing() {
+        let page = sys::page_size();
+        let (file, contents) = image_file("late-signal-map", 1);
+        let mut p = SeccompPlatform::new().unwrap();
+        let t = p.spawn().unwrap();
+        let spin = start_mmap(&mut p, t, 0x2000_0000, MAP_PRIVATE);
+        let fd = p.hand_over(t, &file).unwrap();
+        assert_eq!(host_fds(&p, t), 1);
+        p.interrupt(t).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let addr = 0x3000_0000;
+        p.map_fd(t, addr, page, Prot::READ, fd, 0).unwrap();
+        p.take_back(t, fd).unwrap();
+        assert_eq!(host_fds(&p, t), 0);
+        let mut buf = vec![0; page as usize];
+        p.read(t, addr, &mut buf).unwrap();
+        assert_eq!(buf, contents);
+        p.resume(t, Resume::Return(4)).unwrap();
+        let context = stop_spinning(&mut p, t);
+        assert_eq!((ret_of(&context), context.pc()), (4, spin));
+    }
+
+    /// A task that already has an fd open is not given another: K's rule
+    /// that there is never one is broken, so the task must not run again.
+    #[test]
+    fn a_task_with_an_fd_open_is_killed() {
+        let mut p = SeccompPlatform::new().unwrap();
+        let t = p.spawn().unwrap();
+        start_mmap(&mut p, t, 0x2000_0000, MAP_PRIVATE);
+        let (file, _) = image_file("second-fd", 1);
+        assert_eq!(p.hand_over(t, &file).unwrap(), 0);
+        let page = sys::page_size();
+        assert!(matches!(
+            p.map_file(t, 0x3000_0000, page, Prot::READ, &file, 0),
+            Err(PlatformError::Violation(_))
+        ));
+        assert_eq!(p.task_count(), 0);
+    }
+
+    /// Where a file cannot be handed over (no notifications, files not to
+    /// be mapped, an `mmap` made at the stub's instruction), the platform
+    /// says so and the `mmap` stops for the tracer, as before.
+    #[test]
+    fn files_are_not_handed_over_to_a_traced_call() {
+        let page = sys::page_size();
+        let (file, _) = image_file("traced-map", 1);
+        for case in ["no notifications", "off", "at the stub"] {
+            let mut p = SeccompPlatform::new().unwrap();
+            match case {
+                "no notifications" => p.set_fast_path(false),
+                "off" => p.map_files = false,
+                _ => {}
+            }
+            let t = p.spawn().unwrap();
+            if case == "at the stub" {
+                call_mmap(&mut p, t, stub::STUB_SYSCALL, MAP_PRIVATE);
+            } else {
+                start_mmap(&mut p, t, 0x2000_0000, MAP_PRIVATE);
+            }
+            assert!(!p.is_notified(t), "{case}");
+            assert!(!p.maps_files(Some(t)), "{case}");
+            assert!(
+                matches!(
+                    p.map_file(t, 0x3000_0000, page, Prot::READ, &file, 0),
+                    Err(PlatformError::Unsupported(_))
+                ),
+                "{case}"
+            );
+            // Anything else can be injected there, also in place.
+            p.map(t, 0x3000_0000, page, Prot::RW, Sharing::Private)
+                .unwrap();
+            assert_eq!(host_fds(&p, t), 0, "{case}");
+        }
     }
 
     #[test]
@@ -2096,8 +2433,8 @@ mod tests {
         }
     }
 
-    /// A traced app syscall (`mmap`) that the core answers by injecting
-    /// one: the injected `mmap` replaces the pending syscall, and a fork
+    /// A traced app syscall (`mmap` of anonymous memory) that the core
+    /// answers by injecting one: the injected `mmap` replaces the pending syscall, and a fork
     /// made at that stop sees the new mapping.
     #[test]
     fn an_injected_syscall_replaces_the_pending_one() {
@@ -2111,8 +2448,8 @@ mod tests {
         context.set_pc(addr);
         context.set_sp(addr + 2 * page);
         match &mut context {
-            Context::Aarch64(c) => c.x[8] = mmap,
-            Context::X86_64(c) => c.rax = mmap,
+            Context::Aarch64(c) => (c.x[8], c.x[3]) = (mmap, MAP_PRIVATE | MAP_ANONYMOUS),
+            Context::X86_64(c) => (c.rax, c.r10) = (mmap, MAP_PRIVATE | MAP_ANONYMOUS),
         }
         p.set_context(t, &context).unwrap();
         p.resume(t, Resume::Continue).unwrap();

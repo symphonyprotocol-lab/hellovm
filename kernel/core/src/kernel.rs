@@ -1192,8 +1192,8 @@ mod tests {
     use crate::elf::tests::sample;
     use crate::errno::{
         EADDRINUSE, EADDRNOTAVAIL, EAFNOSUPPORT, EAGAIN, EBADF, ECONNABORTED, ECONNREFUSED,
-        ECONNRESET, EEXIST, EFAULT, EHOSTUNREACH, EINPROGRESS, EINTR, ENETUNREACH, ENOENT, ENOSYS,
-        ENOTDIR, EPIPE,
+        ECONNRESET, EEXIST, EFAULT, EHOSTUNREACH, EINPROGRESS, EINTR, EINVAL, ENETUNREACH, ENOENT,
+        ENOSYS, ENOTDIR, EPIPE,
     };
     use crate::platform::Context;
     use crate::signal::{SA_RESTORER, SA_SIGINFO, SIGCHLD, SIGPIPE, SIGUSR1};
@@ -1484,6 +1484,119 @@ mod tests {
         assert_eq!(kernel.vfs.read_all(&mut kernel.host, f).unwrap(), b"data");
         assert_eq!(kernel.vfs.dir_path(kernel.cwd).unwrap(), b"/tmp/d");
         assert_eq!(kernel.st.files.len(), 0, "every description was released");
+    }
+
+    /// `mmap` maps whole pages of an unmodified image file where the
+    /// platform can, and copies everything else. The app sees the same
+    /// memory either way, also when the platform fails.
+    #[test]
+    fn mmap_maps_whole_pages_of_unmodified_image_files() {
+        let arch = Arch::Aarch64;
+        let lib: Vec<u8> = (0..0x2800u32).map(|i| (i % 251) as u8 + 1).collect();
+        let (at_fdcwd, o_rdwr) = ((-100i64) as u64, 2);
+        let (shared, private, fixed) = (1, 2, 0x10);
+        let (over, over_rw) = (0x6000_0000u64, 3);
+        let traps = vec![
+            // 3: read-only, 4: for reading and writing.
+            sc(arch, Sysno::Openat, &[at_fdcwd, SCRATCH, 0, 0]),
+            sc(arch, Sysno::Openat, &[at_fdcwd, SCRATCH, o_rdwr, 0]),
+            // 2: the whole file and a page after its end; from its second
+            // page, shared; over memory the app has.
+            sc(arch, Sysno::Mmap, &[0, 0x4000, 5, private, 3, 0]),
+            sc(arch, Sysno::Mmap, &[0, 0x1000, 1, shared, 3, 0x1000]),
+            sc(
+                arch,
+                Sysno::Mmap,
+                &[over, 0x2000, 3, private | fixed | 0x20, u64::MAX, 0],
+            ),
+            sc(
+                arch,
+                Sysno::Mmap,
+                &[over, 0x1000, over_rw, private | fixed, 4, 0x1000],
+            ),
+            // 6: copied: no whole page, past the end, shared and writable.
+            sc(arch, Sysno::Mmap, &[0, 0x800, 1, private, 3, 0x2000]),
+            sc(arch, Sysno::Mmap, &[0, 0x1000, 1, private, 3, 0x4000]),
+            sc(arch, Sysno::Mmap, &[0, 0x2000, 3, shared, 4, 0]),
+            // 9: errors are the same as without mapping.
+            sc(arch, Sysno::Mmap, &[0, 0x1000, 1, private, 3, 0x800]),
+            sc(arch, Sysno::Mmap, &[0, 0, 1, private, 3, 0]),
+            sc(arch, Sysno::Mmap, &[0, 0x1000, 1, private, 9, 0]),
+            sc(arch, Sysno::Mmap, &[0, 0x1000, 1, 0, 3, 0]),
+            // 13: changed by the sandbox: copied.
+            sc(arch, Sysno::Pwrite64, &[4, SCRATCH + 0x100, 4, 0]),
+            sc(arch, Sysno::Mmap, &[0, 0x2000, 1, private, 3, 0]),
+            sc(arch, Sysno::ExitGroup, &[0]),
+        ];
+        // What the app sees of each mapping, and what came from the file.
+        let run = |maps_files, map_file_fails| {
+            let mut host = host_with_prog(arch);
+            let image = host.image.as_mut().unwrap();
+            image.insert("bin/lib".into(), MockEntry::File(lib.clone()));
+            host.hands_out_files = true;
+            let mut plat = MockPlatform::with_scripts(arch, &host, vec![traps.clone()]);
+            let mut kernel = Kernel::new(host).with_trace();
+            kernel
+                .exec(&mut plat, b"/bin/prog", &[b"prog".to_vec()], &[])
+                .unwrap();
+            let mem = plat.mem(INIT);
+            mem.poke(SCRATCH, &[0; 0x4000]);
+            mem.poke(SCRATCH, b"/bin/lib\0");
+            mem.poke(SCRATCH + 0x100, b"new!");
+            (mem.maps_files, mem.map_file_fails) = (maps_files, map_file_fails);
+            assert_eq!(kernel.run(&mut plat).unwrap(), ExitStatus::Exited(0));
+            // As for `execve`: none is opened where none can be mapped.
+            assert_eq!(kernel.host.image_opens > 0, maps_files);
+            let r = returns(&plat, INIT);
+            let mem = plat.mem(INIT);
+            let views: Vec<_> = [
+                (2, 0x4000),
+                (3, 0x1000),
+                (5, 0x2000),
+                (6, 0x1000),
+                (7, 0x1000),
+                (8, 0x2000),
+                (14, 0x2000),
+            ]
+            .map(|(i, len)| {
+                let addr = r[i] as u64;
+                (
+                    mem.peek(addr, len),
+                    mem.prot(addr),
+                    mem.prot(addr + len as u64 - 1),
+                )
+            })
+            .into();
+            (r, views, mem.file_maps.clone())
+        };
+        let (r, views, mapped) = run(true, false);
+        assert_eq!(&r[..2], &[3, 4]);
+        assert_eq!(r[5] as u64, over);
+        assert_eq!(&r[9..14], &[-EINVAL, -EINVAL, -EBADF, -EINVAL, 4]);
+        assert_eq!(
+            mapped,
+            [
+                (r[2] as u64, 0x2000, 0),
+                (r[3] as u64, 0x1000, 0x1000),
+                (over, 0x1000, 0x1000)
+            ]
+        );
+        let mut whole = lib.clone();
+        whole.resize(0x4000, 0);
+        assert_eq!(views[0].0, whole);
+        assert_eq!(views[1].0, lib[0x1000..0x2000]);
+        assert_eq!(views[2].0[..0x1000], lib[0x1000..0x2000]);
+        assert_eq!(views[2].0[0x1000..], [0; 0x1000]);
+        assert_eq!(&views[6].0[..4], b"new!");
+        assert_eq!(views[6].0[4..], lib[4..0x2000]);
+        // Copied instead: on a platform that maps no files, and by one
+        // that fails to. Same addresses, results, contents, protection.
+        for (maps_files, fails) in [(false, false), (true, true)] {
+            let (copied_r, copied_views, copied) = run(maps_files, fails);
+            assert!(copied.is_empty());
+            assert_eq!(copied_r, r);
+            assert!(copied_views == views, "{maps_files} {fails}");
+        }
     }
 
     #[test]

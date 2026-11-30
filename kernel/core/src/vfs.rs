@@ -1099,8 +1099,8 @@ impl Vfs {
     }
 
     /// The host file behind an unmodified image file, opened for reading,
-    /// if the host hands one out and it still has the size the sandbox
-    /// sees. `None` for every other node.
+    /// if the host hands one out (one the app may map like a copy) and it
+    /// still has the size the sandbox sees. `None` for every other node.
     pub fn image_file<H: Host + ?Sized>(&self, host: &mut H, ino: Ino) -> Option<std::fs::File> {
         let Content::File(FileData::Lower { path, size }) = &self.node(ino).content else {
             return None;
