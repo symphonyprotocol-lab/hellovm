@@ -31,8 +31,8 @@ on the filter's listener, the core emulates the call and the event loop
 answers with the result, which the host returns as the syscall's value
 (never "run it"). The rest return `SECCOMP_RET_TRACE` and stop the thread
 for the event loop, which is also its ptrace tracer: the syscalls whose
-emulation changes registers or the address space (`mmap`, `munmap`,
-`mprotect`, `mremap`, `brk`, `clone`, `clone3`, `fork`, `vfork`,
+emulation changes registers or the address space (`mmap` of anonymous
+memory, `munmap`, `mprotect`, `mremap`, `brk`, `clone`, `clone3`, `fork`, `vfork`,
 `execve`, `execveat`, `rt_sigreturn`, x86_64 `arch_prctl`). Changes to an
 address space, and new tasks, are injected `mmap`, `munmap`, `mprotect`
 and `clone` through a trusted stub page, with arguments the tracer wrote.
@@ -73,8 +73,9 @@ one CPU (`taskset -c 3`) took it from 25 µs to 4.2 µs a call, which shows
 how much of it was wake-ups across CPUs. These are a VM's numbers; on a
 native host every column is faster.
 
-**Memory calls.** `mmap`, `munmap`, `mprotect` and `brk` still stop for
-ptrace: the core answers them by injecting `mmap`, `munmap` or `mprotect`
+**Memory calls.** Anonymous `mmap`, `munmap`, `mprotect` and `brk` still
+stop for ptrace (the `mmap` of a file does not, see **Memory of an app
+process**): the core answers them by injecting `mmap`, `munmap` or `mprotect`
 into the app process. The first syscall injected at a seccomp stop
 replaces the app's pending one: its number and arguments are rewritten,
 and the host runs it after re-running the filter, which traces it again
@@ -100,24 +101,85 @@ with it on GitHub's 4-CPU x86_64 runners.
 
 **Memory of an app process.** The core lays out every address space
 itself, so a file the app maps is normally anonymous memory filled with
-the file's contents, paid for again by every process. `execve` is the
-exception on this platform: the executable and its program interpreter,
-when they are unmodified image files, are mapped from the host file
-(`MAP_PRIVATE`, the host's page cache, shared by every process until a
-page is written). The files reach the new app process the way a warm
-clone's snapshot does: they are open in it when it is created, mapped by
-injected `mmap` and closed by injected `close` before any app code runs.
-Pages two segments share, partial pages, files on a `noexec` mount (the
-host would not let their mappings be executable) and the libraries the
-dynamic loader maps later are still copies. It matters most for big executables:
-on GitHub's `ubuntu-latest` (Ubuntu 26.04, x86_64) `/bin/sleep` is the
+the file's contents, paid for again by every process. On this platform
+unmodified image files are the exception: they are mapped from the host
+file (`MAP_PRIVATE`, the host's page cache, shared by every process until
+a page is written).
+
+- `execve` maps the executable and its program interpreter. Their files
+  reach the new app process the way a warm clone's snapshot does: they
+  are open in it when it is created, mapped by injected `mmap` and closed
+  by injected `close` before any app code runs.
+- `mmap` maps everything else, the shared libraries the dynamic loader
+  maps above all. The process is already running then, so the kernel
+  process opens the file in it while its thread waits in the host kernel,
+  at its own `mmap`: the filter makes the `mmap` of a file a notification
+  (not a ptrace stop), and `SECCOMP_IOCTL_NOTIF_ADDFD` opens an fd in a
+  thread that waits for one. The notification is then ended as usual
+  (`SIGURG`), and `mmap` and `close` are injected through the stub. The
+  thread runs no app code while the fd is open, every app thread has an
+  fd table of its own, the injected calls still take no memory arguments,
+  and a thread whose fd could not be closed is killed. `spawn.rs` has the
+  full argument ("Image files mapped at run time") and why the
+  alternatives (an injected `recvmsg` on a socket every app process would
+  keep, `pidfd_getfd`) were rejected.
+
+What is mapped are whole pages inside a regular image file that the
+sandbox has not changed, at a page-aligned offset. At run time the app's
+fd must be readable, and the mapping private, or shared through an fd
+that is not open for writing (shared file mappings are private copies
+anyway). The rest is still copied: partial pages and, at `execve`, pages
+two segments share; changed and in-memory files; and files on a `noexec`
+mount, which the host would not let the app make executable. Without
+notifications, or before Linux 5.9 (no `ADDFD`), files mapped at run time
+are copied.
+`HELLOVM_SECCOMP_MAP_FILES=0` copies everything. One reason to set it:
+sandboxes that use the same image file share its pages, as containers on
+one host do, which makes cache-timing attacks (Flush+Reload) on shared
+code possible between them, for example on a cryptographic library.
+
+RssAnon + RssShmem of one app process (what noded counts), in the dev
+container above (Debian bookworm, aarch64, release build).
+`hellovm/tests/file_maps.rs` prints the first two rows, with the same
+numbers for "only `execve` maps" and for copying everything (1,896 kB and
+11,004 kB):
+
+| | only `execve` maps | `mmap` too |
+|---|---|---|
+| `sleep` | 1,716 kB | 104 kB |
+| `python3 -c`, held after start-up | 5,508 kB | 2,632 kB |
+| `python3 -c pass`, highest sample (median of 15 runs) | 5,544 kB | 2,668 kB |
+| a busybox `sh` and 40 `sleep`s, all together | 68,716 kB | 4,236 kB |
+
+On GitHub's `ubuntu-latest` (Ubuntu 26.04, x86_64), from the same test in
+CI: `sleep` 6,416 kB and 1,284 kB (17,172 kB with everything copied), the
+held `python3` 9,792 kB and 3,112 kB (16,896 kB).
+
+The dev container's host has transparent huge pages set to `always`. Depending on the
+address layout, a run can get one 2 MiB huge page in its own anonymous
+memory and then shows 2,048 kB more: 1 of 40 held runs with `mmap` too
+(4,676 kB), and the highest `python3 -c pass` sample of the other column
+(7,588 kB).
+
+Mapping costs the same for every size, and copying grows with it: `mmap`
+and `munmap` of part of an image file take 220-240 µs, against about
+160 µs for a copy of 4 KiB, 175 µs for 64 KiB, 400 µs for 1 MiB and 870 µs
+for 4 MiB. The `mmap` of a file that has to be copied takes about 40 µs
+more than when it was a ptrace stop. Start-up times did not change
+measurably (60 runs each, alternating: `python3 -c pass` 23.6 ms before
+and 23.1 ms after, with `asyncio`, `json`, `decimal`, `ssl` and `sqlite3`
+imported 61.0 and 60.8 ms; `sleep 0` 7.2 and 6.0 ms).
+
+Mapping at `execve` alone matters most for big executables: on GitHub's
+`ubuntu-latest` (Ubuntu 26.04, x86_64) `/bin/sleep` is the
 11.8 MB coreutils multicall binary, and RssAnon + RssShmem of one app
 `sleep` (what noded counts) went from 17,172 kB to 6,416 kB; 40 of them
 from 690 MiB to 259 MiB; a `python3` (a 7.5 MB executable) from about
 16.6 MiB to 9.7 MiB. A `sleep` on Debian bookworm aarch64 (a 68 KB
-executable) went from 1,896 kB to 1,716 kB, most of what is left being
-the copy of libc. Transparent huge pages play no part: they are
-`madvise` on those runners and `AnonHugePages` is 0.
+executable) went from 1,896 kB to 1,716 kB, most of what was left being
+the copy of libc, which `mmap` now maps. Transparent huge pages play no
+part in those numbers: they are `madvise` on those runners and
+`AnonHugePages` is 0.
 
 What runs today (milestone U5b): x86_64 and aarch64 Linux programs,
 static or dynamically linked, with any number of processes and threads.
@@ -1545,7 +1607,7 @@ hellovm: debug: sandbox: resource limits: active (core 0, nofile 4096)
 hellovm: debug: sandbox: no_new_privs: active ()
 hellovm: debug: sandbox: Landlock: active (ABI 8: image read-only, no TCP, signals and abstract sockets scoped)
 hellovm: debug: sandbox: not dumpable: active ()
-hellovm: debug: sandbox: seccomp allowlist: active (62 syscalls, 312 instructions, 5 code ranges)
+hellovm: debug: sandbox: seccomp allowlist: active (62 syscalls, 313 instructions, 5 code ranges)
 ```
 
 *The seccomp allowlist.* App processes are forked from the kernel
@@ -1582,18 +1644,21 @@ or `PTRACE_SEIZE`), `openat` read-only without `O_CREAT`, `mmap` and
 `mprotect` never executable, `execveat` only of the stub memfd, `kill`,
 `tgkill` and `pidfd_send_signal` only the signals the platform sends,
 `prctl`, `ioctl` and `fcntl` only the operations used (`ioctl`: the
-terminal ones, and on seccomp listeners receiving, answering and the
-synchronous-wake-up flag, never `SECCOMP_IOCTL_NOTIF_ADDFD`), `seccomp`
+terminal ones, and on seccomp listeners receiving, answering, the
+synchronous-wake-up flag and `SECCOMP_IOCTL_NOTIF_ADDFD`, which opens an
+image file in a waiting app thread for one injected `mmap`), `seccomp`
 only `SECCOMP_SET_MODE_FILTER` with or without a listener, `socketpair`
 only Unix datagram pairs and `sendmsg` and `recvmsg` only the flags of the
 listener's hand-over (a new app process sends K its listener over a pair
 made for it; `recvmsg` with `MSG_CMSG_CLOEXEC` also serves warm clones).
 
 *What it does not stop.* The kernel process drives its app processes
-with ptrace and makes them execute `mmap`, `munmap`, `mprotect` and
-`clone` for it; code that takes over the kernel process completely can
-make an app process execute any syscall, or fork a child of its own and
-trace it. Against that, the layers the app processes inherit
+with ptrace and makes them execute `mmap`, `munmap`, `mprotect`, `clone`
+and, after the `mmap` of a file, `close` for it; code that takes over the
+kernel process completely can make an app process execute any syscall, or
+fork a child of its own, which has all of its fds, and trace it. That is
+why it does not matter that seccomp cannot check which fd `ADDFD` opens
+in an app process. Against that, the layers the app processes inherit
 (namespaces, Landlock, resource limits) are the fence; seccomp shrinks
 the host kernel's surface, turns a kernel bug that makes a stray syscall
 into a dead process, and keeps an exploit from simply calling `socket`
@@ -2186,7 +2251,9 @@ No layer is weakened. The app processes' residual host-syscall surface
 in the process, `mmap` of the snapshot memfd (only that fd, `MAP_PRIVATE
 | MAP_FIXED`, a range the platform checked) and `close` of it. `execve`
 uses the same two calls, at the same point, for the image files of the
-executable and its interpreter (see **Memory of an app process**).
+executable and its interpreter, and an `mmap` of an image file uses them
+in a process that already runs, whose calling thread is kept from running
+app code in between (see **Memory of an app process**).
 
 The template is trusted more than a clone: everything a clone starts
 from comes from the template's kernel process, which ran the template's
