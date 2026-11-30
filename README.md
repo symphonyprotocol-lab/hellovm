@@ -107,8 +107,9 @@ when they are unmodified image files, are mapped from the host file
 page is written). The files reach the new app process the way a warm
 clone's snapshot does: they are open in it when it is created, mapped by
 injected `mmap` and closed by injected `close` before any app code runs.
-Pages two segments share, partial pages and the libraries the dynamic
-loader maps later are still copies. It matters most for big executables:
+Pages two segments share, partial pages, files on a `noexec` mount (the
+host would not let their mappings be executable) and the libraries the
+dynamic loader maps later are still copies. It matters most for big executables:
 on GitHub's `ubuntu-latest` (Ubuntu 26.04, x86_64) `/bin/sleep` is the
 11.8 MB coreutils multicall binary, and RssAnon + RssShmem of one app
 `sleep` (what noded counts) went from 17,172 kB to 6,416 kB; 40 of them
@@ -1544,7 +1545,7 @@ hellovm: debug: sandbox: resource limits: active (core 0, nofile 4096)
 hellovm: debug: sandbox: no_new_privs: active ()
 hellovm: debug: sandbox: Landlock: active (ABI 8: image read-only, no TCP, signals and abstract sockets scoped)
 hellovm: debug: sandbox: not dumpable: active ()
-hellovm: debug: sandbox: seccomp allowlist: active (61 syscalls, 310 instructions, 5 code ranges)
+hellovm: debug: sandbox: seccomp allowlist: active (62 syscalls, 312 instructions, 5 code ranges)
 ```
 
 *The seccomp allowlist.* App processes are forked from the kernel
@@ -1558,7 +1559,7 @@ the process if it is not on it; a syscall from anywhere else gets
 `SECCOMP_RET_TRACE`, which is what the app's own filter returns anyway
 (and in the kernel process, which nobody traces, `ENOSYS`). The platform
 reserves those code ranges in every app address space, so guest code
-never runs there. The allowlist (64 calls on aarch64, 3 of them for warm
+never runs there. The allowlist (65 calls on aarch64, 3 of them for warm
 clones, see **Warm clones**) was measured with
 `HELLOVM_SECCOMP_LEARN=FILE` (a test-hooks build), which records every
 syscall the kernel process makes and lets it continue, over the whole

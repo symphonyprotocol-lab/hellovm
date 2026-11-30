@@ -1250,6 +1250,27 @@ mod tests {
         plat.task(task).returns.clone()
     }
 
+    /// The core asks for image files to map only on a platform that maps
+    /// them: the allowlist of a confined kernel process on another one
+    /// does not have what opening them takes. When the host refuses (as
+    /// for a file on a `noexec` mount), the program is copied and runs.
+    #[test]
+    fn execve_opens_image_files_only_to_map_them() {
+        let arch = Arch::Aarch64;
+        for maps_files in [false, true] {
+            let host = host_with_prog(arch);
+            let script = vec![sc(arch, Sysno::ExitGroup, &[3])];
+            let mut plat = MockPlatform::with_scripts(arch, &host, vec![script]);
+            plat.maps_files = maps_files;
+            let mut kernel = Kernel::new(host);
+            kernel
+                .exec(&mut plat, b"/bin/prog", &[b"prog".to_vec()], &[])
+                .unwrap();
+            assert_eq!(kernel.run(&mut plat).unwrap(), ExitStatus::Exited(3));
+            assert_eq!(kernel.host.image_opens, usize::from(maps_files));
+        }
+    }
+
     #[test]
     fn exec_loads_and_starts_the_program() {
         let arch = Arch::Aarch64;

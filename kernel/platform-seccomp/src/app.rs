@@ -1119,6 +1119,10 @@ impl Platform for SeccompPlatform {
         Ok(key)
     }
 
+    fn maps_files(&self) -> bool {
+        true
+    }
+
     fn release_files(&mut self, key: TaskKey) -> Result<(), PlatformError> {
         let files = std::mem::take(&mut self.task(key)?.files);
         for fd in files {

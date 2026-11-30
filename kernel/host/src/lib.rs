@@ -124,7 +124,7 @@ macro_rules! common_host_methods {
             self.common.image()?.read(path, offset, buf)
         }
         fn image_open(&mut self, path: &ImagePath) -> io::Result<File> {
-            self.common.image()?.open_file(path)
+            self.common.image()?.open_to_map(path)
         }
 
         fn random(&mut self, buf: &mut [u8]) -> io::Result<()> {

@@ -529,6 +529,13 @@ pub trait Platform {
         self.spawn()
     }
 
+    /// Whether [`AddressSpace::map_file`] may work for a task spawned with
+    /// files. Where it cannot, the core does not open image files: a
+    /// confined kernel process there need not be allowed what that takes.
+    fn maps_files(&self) -> bool {
+        false
+    }
+
     /// Drops what the platform holds of the files given to
     /// [`Platform::spawn_with_files`] for `task`; the mappings stay.
     fn release_files(&mut self, task: TaskKey) -> Result<(), PlatformError> {

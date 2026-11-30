@@ -240,8 +240,24 @@ impl ImageDir {
         result
     }
 
+    /// [`ImageDir::open_file`], for a file to be mapped into an app process
+    /// with any protection. Refused on a `noexec` mount: the host would
+    /// not let it be mapped, or protected later, executable, which an app
+    /// may do with a copy of it. Asked of each file, because other mounts
+    /// can lie below the image directory.
+    pub fn open_to_map(&mut self, path: &ImagePath) -> io::Result<File> {
+        let file = self.open_file(path)?;
+        if fsys::is_noexec(file.as_fd())? {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "on a noexec mount",
+            ));
+        }
+        Ok(file)
+    }
+
     /// Opens a regular file of the image for reading (close-on-exec).
-    pub fn open_file(&mut self, path: &ImagePath) -> io::Result<File> {
+    fn open_file(&mut self, path: &ImagePath) -> io::Result<File> {
         let entry = self.lookup(path)?;
         let name = entry
             .name
