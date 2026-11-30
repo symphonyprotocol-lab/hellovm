@@ -67,6 +67,21 @@ pub fn require_guest(path: &str, name: &str) -> bool {
 /// A directory under the system temp dir, removed on drop.
 pub struct TempDir(pub PathBuf);
 
+/// A `noexec` mount point that anyone may write to, if the host has one.
+pub fn noexec_dir() -> Option<&'static str> {
+    let mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+    let is_noexec = |dir: &str| {
+        // The last mount on a path is the one in effect.
+        let noexec = mounts
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>())
+            .rfind(|fields| fields[1] == dir)
+            .is_some_and(|fields| fields[3].split(',').any(|o| o == "noexec"));
+        noexec && fs::metadata(dir).is_ok_and(|m| m.permissions().mode() & 0o002 != 0)
+    };
+    ["/dev/shm", "/run/lock"].into_iter().find(|d| is_noexec(d))
+}
+
 impl TempDir {
     pub fn new(tag: &str) -> TempDir {
         static COUNTER: AtomicU32 = AtomicU32::new(0);

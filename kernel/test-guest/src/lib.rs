@@ -37,6 +37,12 @@ pub const PIE: &str = env!("HELLOVM_GUEST_PIE");
 #[cfg(target_os = "linux")]
 pub const SIGNALS: &str = env!("HELLOVM_GUEST_SIGNALS");
 
+/// A static-PIE glibc program that checks file mappings of the image file
+/// it is given. Prints one line per check (see
+/// `hellovm/tests/file_maps.rs`). Empty when cross-compiling.
+#[cfg(target_os = "linux")]
+pub const MAPFILE: &str = env!("HELLOVM_GUEST_MAPFILE");
+
 /// A dynamically linked glibc program. Prints `dynamic: arg=<arg>
 /// sqrt2=1.4142 interp=yes exe=<path>`. Empty when cross-compiling.
 #[cfg(target_os = "linux")]
