@@ -295,6 +295,8 @@ pub struct MockPlatform {
     /// `interrupt` does nothing: a running task's next scripted trap
     /// arrives as it is (a syscall that traps while a template freezes).
     pub ignore_interrupts: bool,
+    /// What [`Platform::maps_files`] says.
+    pub maps_files: bool,
 }
 
 impl MockPlatform {
@@ -309,6 +311,7 @@ impl MockPlatform {
             clock: Rc::clone(&host.clock),
             frozen: None,
             ignore_interrupts: false,
+            maps_files: false,
         }
     }
 
@@ -372,6 +375,10 @@ impl Platform for MockPlatform {
 
     fn address_space(&self) -> AddressSpaceInfo {
         MockApp::default().address_space()
+    }
+
+    fn maps_files(&self) -> bool {
+        self.maps_files
     }
 
     fn cpu_info(&self) -> CpuInfo {
@@ -593,6 +600,8 @@ pub struct MockHost {
     pub stdin_open: bool,
     pub image: Option<BTreeMap<String, MockEntry>>,
     pub asked: Vec<String>,
+    /// How often the kernel asked to open an image file (always refused).
+    pub image_opens: usize,
     pub clock: Rc<Cell<Duration>>,
     /// When set, issued-fake-IP connects splice to an in-memory peer.
     pub splice: bool,
@@ -722,6 +731,11 @@ impl Host for MockHost {
         let n = buf.len().min(data.len() - start);
         buf[..n].copy_from_slice(&data[start..start + n]);
         Ok(n)
+    }
+
+    fn image_open(&mut self, _path: &ImagePath) -> io::Result<std::fs::File> {
+        self.image_opens += 1;
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     fn random(&mut self, buf: &mut [u8]) -> io::Result<()> {

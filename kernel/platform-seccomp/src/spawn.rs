@@ -165,7 +165,8 @@
 //!   and only of an fd K handed to it at [`spawn`]: the snapshot memfd of a
 //!   warm clone, or the image files of the executable and its program
 //!   interpreter at `execve` (opened read-only by K from the image, never
-//!   by the app). Mapping them instead of copying their contents into
+//!   by the app; not those on a `noexec` mount, whose mappings the host
+//!   would not let be executable: they are copied). Mapping them instead of copying their contents into
 //!   anonymous memory lets every process share the host's page cache for
 //!   them, as on Linux. Every handed-over fd is closed by injection before
 //!   the process first runs (`Platform::release_files`), so no app code

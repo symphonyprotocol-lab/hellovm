@@ -75,6 +75,27 @@ pub fn stat_at(dir: BorrowedFd<'_>, entry: Option<&[u8]>) -> io::Result<Stat> {
     Ok(convert(&st))
 }
 
+/// Whether `file` is on a mount that does not let it be executed, nor
+/// mapped executable.
+pub fn is_noexec(file: BorrowedFd<'_>) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: an all-zero statvfs is a valid out buffer.
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: valid fd and out pointer.
+        if unsafe { libc::fstatvfs(file.as_raw_fd(), &mut st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(st.f_flag & libc::ST_NOEXEC != 0)
+    }
+    // Nothing maps image files elsewhere.
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        Ok(false)
+    }
+}
+
 /// `readlinkat(dir, name)`; targets longer than 4096 bytes are an error.
 pub fn read_link_at(dir: BorrowedFd<'_>, entry: &[u8]) -> io::Result<Vec<u8>> {
     let entry = name(entry)?;
@@ -147,4 +168,27 @@ unsafe fn errno_location() -> *mut libc::c_int {
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 unsafe fn errno_location() -> *mut libc::c_int {
     libc::__error()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::os::fd::AsFd;
+
+    /// `/proc` is mounted `noexec` by systemd and by container runtimes;
+    /// the mount table says whether it is here. This test itself runs from
+    /// a mount that is not.
+    #[test]
+    fn noexec_mounts_are_recognised() {
+        let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap();
+        let proc_noexec = mounts
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>())
+            .any(|f| f[1] == "/proc" && f[3].split(',').any(|o| o == "noexec"));
+        let noexec = |path: &std::path::Path| {
+            let file = std::fs::File::open(path).unwrap();
+            super::is_noexec(file.as_fd()).unwrap()
+        };
+        assert_eq!(noexec("/proc/self/status".as_ref()), proc_noexec);
+        assert!(!noexec(&std::env::current_exe().unwrap()));
+    }
 }

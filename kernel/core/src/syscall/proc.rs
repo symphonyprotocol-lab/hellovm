@@ -224,7 +224,10 @@ pub(crate) fn load_program<H: Host + ?Sized, P: Platform + ?Sized>(
         let parsed = elf::parse(&file, arch).map_err(LoadError::elf)?;
         break (file, ino, parsed);
     };
-    let host_exe = host_file(host, vfs, ino, &file);
+    let map_files = plat.maps_files();
+    let host_exe = map_files
+        .then(|| host_file(host, vfs, ino, &file))
+        .flatten();
     let interp = match &parsed.interpreter {
         Some(interp_path) => {
             let (interp_file, interp_ino) = read_executable(host, vfs, vfs.root(), interp_path)?;
@@ -235,7 +238,9 @@ pub(crate) fn load_program<H: Host + ?Sized, P: Platform + ?Sized>(
                     reason: "the program interpreter has an interpreter".into(),
                 });
             }
-            let host_interp = host_file(host, vfs, interp_ino, &interp_file);
+            let host_interp = map_files
+                .then(|| host_file(host, vfs, interp_ino, &interp_file))
+                .flatten();
             Some((interp_file, interp_parsed, host_interp))
         }
         None => None,

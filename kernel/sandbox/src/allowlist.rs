@@ -128,6 +128,8 @@ pub fn entries(stub_fd: i32, tcp: bool, warm: bool) -> Vec<Entry> {
         // glibc 2.43 (Ubuntu 26.04) fstat; older ones use newfstatat.
         allow(SYS_fstat),
         allow(SYS_statx),
+        // Whether an image file to be mapped is on a noexec mount.
+        allow(SYS_fstatfs),
         allow(SYS_readlinkat),
         allow(SYS_getdents64),
         // Memory, never executable.
