@@ -11,6 +11,7 @@ pub const SECCOMP_SET_MODE_FILTER: libc::c_ulong = 1;
 pub const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
 pub const SECCOMP_RET_USER_NOTIF: u32 = 0x7fc0_0000;
 pub const SECCOMP_RET_TRACE: u32 = 0x7ff0_0000;
+pub const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 
 /// `seccomp(SECCOMP_SET_MODE_FILTER)` flag: return a listener fd for the
 /// filter's `SECCOMP_RET_USER_NOTIF` results (close-on-exec).
@@ -22,6 +23,10 @@ pub const SECCOMP_IOCTL_NOTIF_RECV: libc::c_ulong = 0xc050_2100;
 pub const SECCOMP_IOCTL_NOTIF_SEND: libc::c_ulong = 0xc018_2101;
 pub const SECCOMP_IOCTL_NOTIF_ADDFD: libc::c_ulong = 0x4018_2103;
 pub const SECCOMP_IOCTL_NOTIF_SET_FLAGS: libc::c_ulong = 0x4008_2104;
+/// `ADDFD` flag: also answer the notification with the new fd (Linux
+/// 5.14). Only for [`crate::probe`]: the platform answers notifications
+/// with nothing but return values it chose.
+pub const SECCOMP_ADDFD_FLAG_SEND: u32 = 1 << 1;
 /// Wake the task that made the syscall, and the listener, on the CPU of the
 /// waker (Linux 6.6): a round trip without cross-CPU wake-ups.
 pub const SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP: u64 = 1;

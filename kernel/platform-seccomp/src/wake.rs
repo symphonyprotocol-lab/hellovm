@@ -22,12 +22,18 @@
 //!   that loop's thread; the loop reports a wake-up whenever the count
 //!   moved since it last looked, even if the kick came while it was busy.
 //!
+//! [`SignalsBlocked`] holds back all of these signals for a moment. None is
+//! lost: each stays pending until the old mask is back. A `SIGCHLD` then
+//! runs its handler (another thread may have run it before), and a kick
+//! still ends the next sleep.
+//!
 //! The handlers are installed once per host process with `SA_RESTART` (an
 //! interrupted call elsewhere is restarted) and do only async-signal-safe
 //! work: atomic loads, `getpid` and `tgkill`.
 
 use std::cell::Cell;
 use std::io;
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Once};
 use std::time::Duration;
@@ -130,6 +136,54 @@ fn block_kick() -> (libc::sigset_t, bool) {
         libc::sigdelset(&mut sleep_mask, KICK);
         (sleep_mask, was_blocked)
     }
+}
+
+/// Blocks every signal on the calling thread (but `SIGKILL` and `SIGSTOP`,
+/// which cannot be) until it is dropped, which puts the old mask back.
+#[derive(Debug)]
+pub struct SignalsBlocked {
+    old: u64,
+    /// The mask is this thread's.
+    _not_send: PhantomData<*const ()>,
+}
+
+impl SignalsBlocked {
+    pub fn new() -> io::Result<SignalsBlocked> {
+        // Not `pthread_sigmask`, which leaves out the C library's own
+        // signals.
+        Ok(SignalsBlocked {
+            old: set_mask(u64::MAX)?,
+            _not_send: PhantomData,
+        })
+    }
+}
+
+impl Drop for SignalsBlocked {
+    fn drop(&mut self) {
+        let restored = set_mask(self.old);
+        debug_assert!(restored.is_ok(), "{restored:?}");
+    }
+}
+
+/// Sets the calling thread's signal mask, as the host kernel has it, and
+/// returns the old one.
+fn set_mask(mask: u64) -> io::Result<u64> {
+    let mut old = 0u64;
+    // SAFETY: both pointers are to the 8-byte sets the size says; no
+    // handler relies on running in between.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_rt_sigprocmask,
+            libc::SIG_SETMASK as libc::c_long,
+            &mask as *const u64,
+            &mut old as *mut u64,
+            8 as libc::c_long,
+        )
+    };
+    if ret != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(old)
 }
 
 #[derive(Debug)]
@@ -261,5 +315,84 @@ impl Drop for Loop {
                 unsafe { libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) };
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// The calling thread's signal mask. Only looks: unblocking a signal
+    /// even for a moment would let a pending one run its handler.
+    fn mask() -> u64 {
+        let mut mask = 0u64;
+        // SAFETY: no new set; the old one goes to a local of its size.
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_rt_sigprocmask,
+                libc::SIG_BLOCK as libc::c_long,
+                std::ptr::null::<u64>(),
+                &mut mask as *mut u64,
+                8 as libc::c_long,
+            )
+        };
+        assert_eq!(ret, 0);
+        mask
+    }
+
+    const fn bit(sig: libc::c_int) -> u64 {
+        1 << (sig - 1)
+    }
+
+    #[test]
+    fn blocks_every_signal_and_puts_the_old_mask_back() {
+        let old = mask();
+        // Whatever it was, also when the guard goes early.
+        for set in [0, bit(libc::SIGUSR1), bit(KICK) | bit(libc::SIGCHLD)] {
+            set_mask(set).unwrap();
+            let early = || -> io::Result<()> {
+                let _blocked = SignalsBlocked::new()?;
+                assert_eq!(mask(), !(bit(libc::SIGKILL) | bit(libc::SIGSTOP)));
+                Err(io::ErrorKind::Other.into())
+            };
+            assert!(early().is_err());
+            assert_eq!(mask(), set);
+        }
+        set_mask(old).unwrap();
+    }
+
+    /// `SIGCHLD`, a kick and a waker that come while the signals are
+    /// blocked each end the next sleep. (Run alone, it shows this. Children
+    /// of other tests in this process would end the sleep too.)
+    #[test]
+    fn no_wake_up_is_lost_while_signals_are_blocked() {
+        for what in ["SIGCHLD", "kick", "waker"] {
+            let event_loop = Loop::new().unwrap();
+            let waker = event_loop.waker();
+            let before = (mask(), event_loop.wakes());
+            let me = tid();
+            {
+                let _blocked = SignalsBlocked::new().unwrap();
+                std::thread::scope(|scope| {
+                    scope.spawn(|| match what {
+                        // To this thread, so no other thread can take it.
+                        // SAFETY: plain syscall; a thread of this process.
+                        "SIGCHLD" => unsafe {
+                            libc::syscall(libc::SYS_tgkill, pid(), me, libc::SIGCHLD);
+                        },
+                        "kick" => kick(me),
+                        _ => waker.wake(),
+                    });
+                });
+            }
+            assert_eq!(mask(), before.0, "{what}");
+            let start = Instant::now();
+            let timeout = Some(Duration::from_secs(20));
+            assert_eq!(event_loop.poll(&mut [], timeout).unwrap(), 0);
+            assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+            let woken = event_loop.wakes().wrapping_sub(before.1);
+            assert_eq!(woken, u32::from(what == "waker"));
+        }
     }
 }

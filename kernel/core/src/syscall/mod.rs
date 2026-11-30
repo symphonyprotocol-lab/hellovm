@@ -33,7 +33,7 @@ use crate::errno::{Errno, SysResult, EFAULT, ENAMETOOLONG, ENOSYS};
 use crate::fd::{FileId, FileObject, OpenFile};
 use crate::host::Host;
 use crate::kernel::now;
-use crate::platform::{GuestAddr, Platform, SyscallTrap, TaskKey};
+use crate::platform::{GuestAddr, Platform, PlatformError, SyscallTrap, TaskKey};
 use crate::task::{Parked, Pid, Process, Restart, State, Tid, WaitKind};
 use crate::vfs::{Timespec, Vfs, PATH_MAX};
 
@@ -86,6 +86,12 @@ pub(crate) struct Ctx<'a, H: ?Sized, P: ?Sized> {
     /// Set by [`Ctx::park`] and by handlers that end in something other than
     /// a return value.
     pub action: Option<Action>,
+    /// Set by a handler that lost the thread's task
+    /// ([`PlatformError::task_lost`]). The kernel then ends the sandbox
+    /// with this error, whatever the handler returns. It must not act on
+    /// that first: [`Ctx::resume`] would deliver a pending signal to the
+    /// missing task and could take the loss for the end of one process.
+    pub lost: Option<PlatformError>,
 }
 
 /// The guest's `AT_FDCWD`.

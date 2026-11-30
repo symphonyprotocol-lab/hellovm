@@ -13,6 +13,8 @@
 //!   at an address the filter would take for the kernel's own code.
 //! * The top of the user address space, so that a new app process can be
 //!   emptied with two `munmap`s without reading its `/proc/<pid>/maps`.
+//! * Whether the host's `ADDFD` can be relied on ([`crate::probe`]). To
+//!   find out, the kernel process needs a child that runs unconfined.
 //!
 //! Nothing here is read again later: a confined kernel process cannot open
 //! `/proc`, and does not need to.
@@ -24,6 +26,7 @@ use std::sync::OnceLock;
 
 use hellovm_core::Arch;
 
+use crate::probe;
 use crate::stub;
 use crate::sys;
 
@@ -33,6 +36,7 @@ pub struct HostProfile {
     stub: OwnedFd,
     code: Vec<Range<u64>>,
     task_size: u64,
+    add_fd: bool,
 }
 
 static PROFILE: OnceLock<Result<HostProfile, String>> = OnceLock::new();
@@ -62,6 +66,7 @@ impl HostProfile {
             stub,
             code,
             task_size,
+            add_fd: probe::add_fd_is_reliable(),
         })
     }
 
@@ -78,6 +83,12 @@ impl HostProfile {
     /// One past the highest address the host can map for a process.
     pub fn task_size(&self) -> u64 {
         self.task_size
+    }
+
+    /// Whether the host can be relied on to open a file in a task that
+    /// waits for a notification ([`crate::probe`]).
+    pub fn add_fd(&self) -> bool {
+        self.add_fd
     }
 
     /// The highest address the core may use in an app address space:

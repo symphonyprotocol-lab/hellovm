@@ -305,6 +305,8 @@ pub struct MockPlatform {
     /// What [`Platform::maps_files`] says for a task to be spawned. For a
     /// task there is, its [`MockApp::maps_files`] counts.
     pub maps_files: bool,
+    /// [`Platform::map_file`] kills the task and fails with this error.
+    pub map_file_loses_task: Option<fn(String) -> PlatformError>,
 }
 
 impl MockPlatform {
@@ -320,6 +322,7 @@ impl MockPlatform {
             frozen: None,
             ignore_interrupts: false,
             maps_files: false,
+            map_file_loses_task: None,
         }
     }
 
@@ -583,6 +586,10 @@ impl Platform for MockPlatform {
         offset: u64,
     ) -> Result<(), PlatformError> {
         self.live(task)?;
+        if let Some(error) = self.map_file_loses_task {
+            self.kill(task)?;
+            return Err(error("lost while mapping a file".into()));
+        }
         self.mem(task).map_file(addr, len, prot, file, offset)
     }
 

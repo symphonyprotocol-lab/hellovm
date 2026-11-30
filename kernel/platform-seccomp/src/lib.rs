@@ -35,6 +35,7 @@ compile_error!("the seccomp platform supports x86_64 and aarch64 hosts only");
 mod app;
 mod filter;
 mod notify;
+mod probe;
 mod profile;
 mod regs;
 mod snapshot;
