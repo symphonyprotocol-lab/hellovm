@@ -265,7 +265,9 @@ pub trait AddressSpace {
     /// host's own copy of the file, shared with every other mapping of it
     /// until written. `file` must be one handed to
     /// [`Platform::spawn_with_files`] for this address space, before
-    /// [`Platform::release_files`]. A platform that cannot map host files
+    /// [`Platform::release_files`], or any image file while
+    /// [`Platform::maps_files`] says so for the task; either way the app
+    /// never runs with it open. A platform that cannot map host files
     /// refuses with [`PlatformError::Unsupported`]; whatever was mapped
     /// there may be gone after any failure.
     fn map_file(
@@ -529,10 +531,14 @@ pub trait Platform {
         self.spawn()
     }
 
-    /// Whether [`AddressSpace::map_file`] may work for a task spawned with
-    /// files. Where it cannot, the core does not open image files: a
-    /// confined kernel process there need not be allowed what that takes.
-    fn maps_files(&self) -> bool {
+    /// Whether [`AddressSpace::map_file`] may work: for a task spawned with
+    /// files (`None`), or for any image file in stopped task `task` now.
+    /// The latter can end with the next change to the task, so the mapping
+    /// must come first. Where it cannot work, the core does not open image
+    /// files: a confined kernel process there need not be allowed what
+    /// that takes.
+    fn maps_files(&self, task: Option<TaskKey>) -> bool {
+        let _ = task;
         false
     }
 

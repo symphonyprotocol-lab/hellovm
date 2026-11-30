@@ -21,6 +21,10 @@
 //! task the core needs in a ptrace stop after all is converted (see
 //! `app`). `HELLOVM_SECCOMP_NOTIF=0` turns the fast path off.
 //!
+//! Unmodified image files are mapped from the host file instead of copied,
+//! at `execve` and when the app maps them (see `spawn`, "Image files mapped
+//! at run time"). `HELLOVM_SECCOMP_MAP_FILES=0` copies them all.
+//!
 //! Linux only; on other hosts this crate is empty.
 
 #![cfg(target_os = "linux")]

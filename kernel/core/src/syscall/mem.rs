@@ -3,8 +3,9 @@
 
 use crate::errno::{Errno, SysResult, EINVAL, ENOMEM};
 use crate::host::Host;
-use crate::mm::{Mm, MAP_ANONYMOUS};
+use crate::mm::{Mm, MAP_ANONYMOUS, MAP_PRIVATE, MAP_TYPE};
 use crate::platform::{GuestAddr, Platform, TaskMem};
+use crate::vfs::FileType;
 
 use super::Ctx;
 
@@ -30,6 +31,11 @@ impl<H: Host + ?Sized, P: Platform + ?Sized> Ctx<'_, H, P> {
         fd: i64,
         offset: u64,
     ) -> SysResult<u64> {
+        if flags & MAP_ANONYMOUS == 0 {
+            if let Some(addr) = self.mmap_image(addr, len, prot, flags, fd, offset)? {
+                return Ok(addr);
+            }
+        }
         let contents = if flags & MAP_ANONYMOUS == 0 {
             let (mm, _) = self.mm_and_space()?;
             if !offset.is_multiple_of(mm.page_size()) {
@@ -41,6 +47,61 @@ impl<H: Host + ?Sized, P: Platform + ?Sized> Ctx<'_, H, P> {
         };
         let (mm, mut space) = self.mm_and_space()?;
         mm.mmap(&mut space, addr, len, prot, flags, contents.as_deref())
+    }
+
+    /// `mmap` of a file that can be mapped instead of copied: an image
+    /// file the sandbox has not changed, open for reading, and the mapping
+    /// private or of an fd that is not open for writing. Whole pages of
+    /// the file are mapped (always privately, so a mapping here behaves
+    /// like a copy), the rest is copied. `None`: not such a file, nothing
+    /// to map or the platform would not; `sys_mmap` then copies it and
+    /// reports what is wrong with the arguments.
+    fn mmap_image(
+        &mut self,
+        addr: GuestAddr,
+        len: u64,
+        prot: u64,
+        flags: u64,
+        fd: i64,
+        offset: u64,
+    ) -> SysResult<Option<u64>> {
+        if !self.plat.maps_files(Some(self.task)) {
+            return Ok(None);
+        }
+        let (mm, _) = self.mm_and_space()?;
+        let page = mm.page_size();
+        let (Some(len_up), true) = (mm.page_up(len), offset.is_multiple_of(page)) else {
+            return Ok(None);
+        };
+        let Ok((_, file)) = self.file(fd) else {
+            return Ok(None);
+        };
+        let private = flags & MAP_TYPE == MAP_PRIVATE;
+        let Some(ino) = file
+            .node()
+            .filter(|_| file.access.readable() && (private || !file.access.writable()))
+        else {
+            return Ok(None);
+        };
+        if self.vfs.file_type(ino) != FileType::Regular {
+            return Ok(None);
+        }
+        let in_file = self.vfs.size(ino).saturating_sub(offset);
+        let whole = len_up.min(in_file) & !(page - 1);
+        if whole == 0 {
+            return Ok(None);
+        }
+        let Some(host_file) = self.vfs.image_file(self.host, ino) else {
+            return Ok(None);
+        };
+        let tail = if whole < len_up.min(in_file) {
+            self.mapping_contents(fd, offset + whole, len_up - whole, flags)?
+        } else {
+            Vec::new()
+        };
+        let (mm, mut space) = self.mm_and_space()?;
+        let source = (&host_file, offset, whole);
+        mm.mmap_image(&mut space, addr, len, prot, flags, source, &tail)
     }
 
     pub fn sys_munmap(&mut self, addr: GuestAddr, len: u64) -> SysResult<u64> {

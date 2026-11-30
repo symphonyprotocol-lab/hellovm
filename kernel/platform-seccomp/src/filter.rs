@@ -13,7 +13,10 @@
 //!   always changes the task's registers or address space (see
 //!   [`trace_numbers`]), every syscall made from the stub's instruction
 //!   (the injected ones), the legacy vsyscall page (x86_64), and the
-//!   bootstrap's hand-over of the listener. Without a listener (the kernel
+//!   bootstrap's hand-over of the listener. `mmap` is split: of anonymous
+//!   memory it is traced, of a file it is notified, because the kernel
+//!   process can only open an image file in a task that waits for a
+//!   notification (see `spawn`). Without a listener (the kernel
 //!   process died), `RET_USER_NOTIF` syscalls fail with `ENOSYS`: this
 //!   variant fails closed too.
 //!
@@ -34,6 +37,7 @@ const BPF_RET: u16 = 0x06;
 const BPF_W: u16 = 0x00;
 const BPF_ABS: u16 = 0x20;
 const BPF_JEQ: u16 = 0x10;
+const BPF_JSET: u16 = 0x40;
 const BPF_K: u16 = 0x00;
 
 /// Offsets in `struct seccomp_data`.
@@ -42,6 +46,7 @@ const ARCH_OFFSET: u32 = 4;
 const IP_LO_OFFSET: u32 = 8;
 const IP_HI_OFFSET: u32 = 12;
 const ARG0_LO_OFFSET: u32 = 16;
+const ARG3_LO_OFFSET: u32 = 40;
 
 fn stmt(code: u16, k: u32) -> libc::sock_filter {
     libc::sock_filter {
@@ -77,7 +82,7 @@ pub fn trace_all(audit_arch: u32) -> Vec<libc::sock_filter> {
 /// `mprotect`, `mremap`, `brk`), creates or replaces tasks (`clone`,
 /// `clone3`, `fork`, `vfork`, `execve`, `execveat`) or sets registers
 /// (`rt_sigreturn`, x86_64 `arch_prctl`), all of which need the task in a
-/// ptrace stop. A notified syscall can still need one (a signal delivered
+/// ptrace stop. [`notify`] can exempt the `mmap` of a file. A notified syscall can still need one (a signal delivered
 /// on its return); the platform then converts it (see `app`), which costs
 /// a little more than a traced stop, so the common cases are listed here.
 pub fn trace_numbers(arch: Arch) -> Vec<u32> {
@@ -110,17 +115,24 @@ enum Insn {
         k: u32,
         jf: u8,
     },
+    /// `jset k`: to the `RET_TRACE` at the end if any bit is set.
+    JsetTrace {
+        k: u32,
+    },
 }
 
 /// The filter with the user-notification fast path (see the module
 /// documentation). `trace` lists the syscall numbers that stop for the
 /// tracer ([`trace_numbers`]); `sendmsg` with `handoff_fd` as its first
 /// argument does too (the bootstrap hands the listener to the kernel
-/// process with it). `x86_64` adds the legacy vsyscall page (its addresses
+/// process with it). With `file_mmap`, the number of `mmap`, only its calls
+/// with `MAP_ANONYMOUS` are traced and the rest are notified, whatever
+/// `trace` says. `x86_64` adds the legacy vsyscall page (its addresses
 /// are the only ones with all high 32 bits set) to what is traced.
 pub fn notify(
     audit_arch: u32,
     trace: &[u32],
+    file_mmap: Option<u32>,
     sendmsg: u32,
     handoff_fd: u32,
     x86_64: bool,
@@ -147,6 +159,16 @@ pub fn notify(
         ]);
     }
     prog.push(Insn::Plain(stmt(BPF_LD | BPF_W | BPF_ABS, NR_OFFSET)));
+    if let Some(mmap) = file_mmap {
+        prog.extend([
+            Insn::Plain(jeq(mmap, 0, 3)),
+            Insn::Plain(stmt(BPF_LD | BPF_W | BPF_ABS, ARG3_LO_OFFSET)),
+            Insn::JsetTrace {
+                k: libc::MAP_ANONYMOUS as u32,
+            },
+            Insn::Plain(stmt(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF)),
+        ]);
+    }
     prog.extend(trace.iter().map(|&k| Insn::JeqTrace { k, jf: 0 }));
     prog.extend([
         Insn::Plain(jeq(sendmsg, 0, 2)),
@@ -161,11 +183,15 @@ pub fn notify(
     let mut out: Vec<libc::sock_filter> = prog
         .into_iter()
         .enumerate()
-        .map(|(i, insn)| match insn {
-            Insn::Plain(insn) => insn,
-            Insn::JeqTrace { k, jf } => {
-                let jt = u8::try_from(trace_at - i - 1).expect("filter too long for a jump");
-                jeq(k, jt, jf)
+        .map(|(i, insn)| {
+            let to_trace = || u8::try_from(trace_at - i - 1).expect("filter too long for a jump");
+            match insn {
+                Insn::Plain(insn) => insn,
+                Insn::JeqTrace { k, jf } => jeq(k, to_trace(), jf),
+                Insn::JsetTrace { k } => libc::sock_filter {
+                    code: BPF_JMP | BPF_JSET | BPF_K,
+                    ..jeq(k, to_trace(), 0)
+                },
             }
         })
         .collect();
@@ -193,6 +219,9 @@ mod tests {
                 c if c == BPF_JMP | BPF_JEQ | BPF_K => {
                     pc += usize::from(if acc == insn.k { insn.jt } else { insn.jf });
                 }
+                c if c == BPF_JMP | BPF_JSET | BPF_K => {
+                    pc += usize::from(if acc & insn.k != 0 { insn.jt } else { insn.jf });
+                }
                 c if c == BPF_RET | BPF_K => return insn.k,
                 c => panic!("unexpected opcode {c:#x}"),
             }
@@ -214,7 +243,14 @@ mod tests {
         let arch = Arch::native().unwrap();
         let trace = trace_numbers(arch);
         let (sendmsg, handoff) = (211, 9);
-        let prog = notify(sys::AUDIT_ARCH_AARCH64, &trace, sendmsg, handoff, true);
+        let prog = notify(
+            sys::AUDIT_ARCH_AARCH64,
+            &trace,
+            None,
+            sendmsg,
+            handoff,
+            true,
+        );
         let app = 0x4000_1234;
         let stub_ret = stub::STUB_SYSCALL + SYSCALL_INSN_LEN;
         // An ordinary syscall from app code: notified.
@@ -243,5 +279,31 @@ mod tests {
         let mut other = data(63, app, 0);
         other.arch = 0x4000_0003;
         assert_eq!(run(&prog, &other), SECCOMP_RET_KILL_PROCESS);
+    }
+
+    #[test]
+    fn only_the_mmap_of_a_file_is_notified() {
+        let arch = Arch::native().unwrap();
+        let trace = trace_numbers(arch);
+        let mmap = arch.syscall_nr(Sysno::Mmap).unwrap() as u32;
+        let prog = notify(sys::AUDIT_ARCH_AARCH64, &trace, Some(mmap), 211, 9, true);
+        let app = 0x4000_1234;
+        let call = |nr, ip, flags: i32| {
+            let mut call = data(nr, ip, 0);
+            call.args[3] = flags as u64;
+            run(&prog, &call)
+        };
+        let anonymous = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED;
+        let file = libc::MAP_PRIVATE | libc::MAP_FIXED;
+        assert_eq!(call(mmap, app, anonymous), SECCOMP_RET_TRACE);
+        assert_eq!(call(mmap, app, file), SECCOMP_RET_USER_NOTIF);
+        // An injected one, from the stub, always stops for the tracer.
+        let stub_ret = stub::STUB_SYSCALL + SYSCALL_INSN_LEN;
+        assert_eq!(call(mmap, stub_ret, file), SECCOMP_RET_TRACE);
+        // The other numbers go where they went.
+        for &nr in trace.iter().filter(|&&nr| nr != mmap) {
+            assert_eq!(call(nr, app, file), SECCOMP_RET_TRACE, "{nr}");
+        }
+        assert_eq!(call(63, app, anonymous), SECCOMP_RET_USER_NOTIF);
     }
 }

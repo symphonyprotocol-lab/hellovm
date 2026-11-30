@@ -42,6 +42,9 @@ pub struct MockApp {
     /// Whether [`AddressSpace::map_file`] works (as on the seccomp
     /// platform) or is refused (as on the others).
     pub maps_files: bool,
+    /// [`AddressSpace::map_file`] fails after it has removed what was
+    /// mapped there.
+    pub map_file_fails: bool,
 }
 
 impl MockApp {
@@ -251,6 +254,10 @@ impl AddressSpace for MockApp {
             return Err(PlatformError::Unsupported("file mappings"));
         }
         assert!(offset.is_multiple_of(PAGE));
+        if self.map_file_fails {
+            self.unmap(addr, len)?;
+            return Err(std::io::Error::other("no file mapping").into());
+        }
         self.map(addr, len, prot, Sharing::Private)?;
         let mut data = vec![0; len as usize];
         let n = file.read_at(&mut data, offset)?;
@@ -295,7 +302,8 @@ pub struct MockPlatform {
     /// `interrupt` does nothing: a running task's next scripted trap
     /// arrives as it is (a syscall that traps while a template freezes).
     pub ignore_interrupts: bool,
-    /// What [`Platform::maps_files`] says.
+    /// What [`Platform::maps_files`] says for a task to be spawned. For a
+    /// task there is, its [`MockApp::maps_files`] counts.
     pub maps_files: bool,
 }
 
@@ -377,8 +385,11 @@ impl Platform for MockPlatform {
         MockApp::default().address_space()
     }
 
-    fn maps_files(&self) -> bool {
-        self.maps_files
+    fn maps_files(&self, task: Option<TaskKey>) -> bool {
+        match task {
+            None => self.maps_files,
+            Some(task) => self.spaces[self.tasks[&task].space].maps_files,
+        }
     }
 
     fn cpu_info(&self) -> CpuInfo {
@@ -562,6 +573,19 @@ impl Platform for MockPlatform {
         self.mem(task).map(addr, len, prot, sharing)
     }
 
+    fn map_file(
+        &mut self,
+        task: TaskKey,
+        addr: GuestAddr,
+        len: u64,
+        prot: Prot,
+        file: &std::fs::File,
+        offset: u64,
+    ) -> Result<(), PlatformError> {
+        self.live(task)?;
+        self.mem(task).map_file(addr, len, prot, file, offset)
+    }
+
     fn unmap(&mut self, task: TaskKey, addr: GuestAddr, len: u64) -> Result<(), PlatformError> {
         self.live(task)?;
         self.mem(task).unmap(addr, len)
@@ -600,8 +624,10 @@ pub struct MockHost {
     pub stdin_open: bool,
     pub image: Option<BTreeMap<String, MockEntry>>,
     pub asked: Vec<String>,
-    /// How often the kernel asked to open an image file (always refused).
+    /// How often the kernel asked to open an image file.
     pub image_opens: usize,
+    /// Whether it then gets one (it is refused otherwise).
+    pub hands_out_files: bool,
     pub clock: Rc<Cell<Duration>>,
     /// When set, issued-fake-IP connects splice to an in-memory peer.
     pub splice: bool,
@@ -733,9 +759,24 @@ impl Host for MockHost {
         Ok(n)
     }
 
-    fn image_open(&mut self, _path: &ImagePath) -> io::Result<std::fs::File> {
+    /// Counted. Refused unless [`MockHost::hands_out_files`] is set; then
+    /// a host file with the entry's contents, whose name is already gone.
+    fn image_open(&mut self, path: &ImagePath) -> io::Result<std::fs::File> {
+        static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         self.image_opens += 1;
-        Err(io::ErrorKind::Unsupported.into())
+        if !self.hands_out_files {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let MockEntry::File(data) = self.entry(path)? else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("hellovm-mock-image-{}-{n}", std::process::id());
+        let host_path = std::env::temp_dir().join(name);
+        std::fs::write(&host_path, &data)?;
+        let file = std::fs::File::open(&host_path);
+        std::fs::remove_file(&host_path)?;
+        file
     }
 
     fn random(&mut self, buf: &mut [u8]) -> io::Result<()> {

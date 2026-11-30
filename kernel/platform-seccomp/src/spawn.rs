@@ -38,8 +38,9 @@
 //! * In place: when the task is at the seccomp stop of an app syscall that
 //!   has not run yet, the first syscall K injects (`mmap`, `munmap`,
 //!   `mprotect` or `clone`) replaces that pending syscall instead. K writes
-//!   its number and arguments (`orig_rax` and the argument registers on
-//!   x86_64; x0-x5 and `NT_ARM_SYSTEM_CALL` on aarch64) and lets it run
+//!   its number and arguments (an `mmap` only if it is anonymous: the
+//!   notification filter does not trace the others; `orig_rax` and the
+//!   argument registers on x86_64; x0-x5 and `NT_ARM_SYSTEM_CALL` on aarch64) and lets it run
 //!   with `PTRACE_SYSCALL`; the host re-runs the filters on the changed
 //!   syscall, which return `SECCOMP_RET_TRACE` for these numbers, and that
 //!   re-run counts as already let through by the tracer. The syscall runs
@@ -116,7 +117,74 @@
 //!   interrupt signal K sends to stop a running task for signal delivery;
 //!   K sees every one of them at a signal-delivery-stop and drops it.
 //!
-//! //! # Bootstrap
+//! # Image files mapped at run time
+//!
+//! An app's `mmap` of an unmodified image file (a shared library, above
+//! all) is answered by mapping the host's file, not by a copy. That needs
+//! K's fd of the file in a process that is already running app code, for
+//! the length of one injected `mmap`. Three rules must hold: injected
+//! syscalls take no memory arguments, no app code ever runs in a task with
+//! an fd in its host fd table, and a notification is only ever answered
+//! with a return value.
+//!
+//! 1. The filter notifies the `mmap` calls without `MAP_ANONYMOUS`, so the
+//!    task waits in the host kernel, at its own `mmap`, for an answer.
+//! 2. K opens the file in it with `SECCOMP_IOCTL_NOTIF_ADDFD` on that
+//!    notification ([`crate::notify::Listener::add_fd`]). What to open and
+//!    where is in K's memory; nothing is read from the app's. The host
+//!    gives the lowest free number, so it must be 0. Any other number
+//!    means that an fd was open before, and K kills the task.
+//! 3. K converts the task (see `app`): `SIGURG` ends the notification,
+//!    which is never answered, and the task is in a ptrace stop.
+//! 4. K injects `mmap` of the fd and then `close`, both through the stub,
+//!    checked like every injected syscall. If the `mmap` failed, the fd is
+//!    closed just the same and the core copies the file. If the `close`
+//!    failed, K kills the task.
+//!
+//! * App tasks are never created with `CLONE_FILES`, so each has an fd
+//!   table of its own, also those that share an address space. The fd is
+//!   in the table of one task only, and between steps 2 and 4 that task
+//!   only waits, is stopped, or executes the stub's instruction for K. It
+//!   cannot be forked meanwhile: K makes one injection at a time. Other
+//!   tasks run on, but cannot reach that table, the registers of the
+//!   injected calls, or the mapping before it exists.
+//! * The host has the task itself open the fd, while it waits. If a signal
+//!   ends the wait first, the `ioctl` fails and nothing is open; if a
+//!   signal interrupts the `ioctl`, the host withdraws the request or
+//!   returns its result. So its result is exact. A signal after it only
+//!   ends the notification early; steps 3 and 4 work from that stop.
+//! * Should K die in between, `PTRACE_O_EXITKILL` kills the task. Until it
+//!   does, the filter has neither a listener nor a tracer and fails every
+//!   syscall with `ENOSYS`, so the fd cannot be used.
+//! * The app chooses which image file, offset, length and protection. K
+//!   passes only a file that the core found behind the app's fd and opened
+//!   read-only from the image, which the app may read and copy into
+//!   executable memory anyway. The mapping is always `MAP_PRIVATE`, of
+//!   whole pages inside the file, in a range that is checked like any
+//!   other. Files on a `noexec` mount are left out: the host would refuse
+//!   protections that a copy allows.
+//!
+//! What this costs:
+//!
+//! * K's own seccomp filter must allow `ADDFD`. It can check the request
+//!   but not which fd it names. That gives code that took over K nothing
+//!   new: it can already fork a child that inherits every fd of K and
+//!   trace it, and make any app process execute any syscall (README,
+//!   "Hardening"). The host kernel's code for that `ioctl` becomes
+//!   reachable for it, though not for app code.
+//! * Sandboxes that use the same image file share its page cache pages, as
+//!   containers do, where copies shared nothing. Timing attacks on shared
+//!   cache lines (Flush+Reload) between them become possible, for example
+//!   on the code of a cryptographic library. (Mapping the executable
+//!   already allowed this for executables.) `HELLOVM_SECCOMP_MAP_FILES=0`
+//!   copies everything instead.
+//!
+//! Without notifications (an older host, `HELLOVM_SECCOMP_NOTIF=0`), with
+//! a host that has no `ADDFD` (before Linux 5.9), or for an `mmap` made at
+//! the stub's instruction, the task is not waiting for a notification and
+//! K copies the file.
+//!
+//! # Bootstrap
 //!
 //! 1. K generates the stub executable into a sealed memfd (once per host
 //!    process, see `profile`) and prepares the filter, the `execveat` arguments and a shared page for error reports,
@@ -161,16 +229,18 @@
 //! * `mprotect(addr, len, prot)`
 //! * `clone(CLONE_PARENT | SIGCHLD [| CLONE_VM], 0, 0, 0, 0)` (U2)
 //! * `mmap(addr, len, prot, MAP_PRIVATE | MAP_FIXED, fd, offset)` and
-//!   `close(fd)`, only in a new process before any app code runs in it,
-//!   and only of an fd K handed to it at [`spawn`]: the snapshot memfd of a
-//!   warm clone, or the image files of the executable and its program
-//!   interpreter at `execve` (opened read-only by K from the image, never
-//!   by the app; not those on a `noexec` mount, whose mappings the host
-//!   would not let be executable: they are copied). Mapping them instead of copying their contents into
-//!   anonymous memory lets every process share the host's page cache for
-//!   them, as on Linux. Every handed-over fd is closed by injection before
-//!   the process first runs (`Platform::release_files`), so no app code
-//!   ever runs with an fd in its host fd table.
+//!   `close(fd)`, only of an fd K put there, and only while no app code
+//!   runs in the task. Either K handed it over at [`spawn`], and it is
+//!   closed before the process first runs: the snapshot memfd of a warm
+//!   clone, or the image files of the executable and its program
+//!   interpreter at `execve` (`Platform::release_files`). Or K put it
+//!   there for one `mmap` of an image file at run time, and it is closed
+//!   right after (see above). Image files are opened read-only by K from
+//!   the image, never by the app, and not from a `noexec` mount, whose
+//!   mappings the host would not let be executable: those are copied.
+//!   Mapping the others instead of copying their contents into anonymous
+//!   memory lets every process share the host's page cache for them, as on
+//!   Linux. No app code ever runs with an fd in its host fd table.
 //!
 //! with `prot` limited to `PROT_READ | PROT_WRITE | PROT_EXEC`, `addr` and
 //! `len` page-aligned and inside the app's address range, never touching the
@@ -185,7 +255,7 @@
 //! `process_vm_readv`/`writev`, `pidfd_open` (for [`crate::AppKiller`]) and
 //! `tgkill` with `SIGURG` (to interrupt a running task, or to end a
 //! notification the core needs a ptrace stop for), and the listener
-//! `ioctl`s; see `wake` for how K waits. On x86_64 the legacy vsyscall page is
+//! `ioctl`s (`ADDFD` only for image files mapped at run time); see `wake` for how K waits. On x86_64 the legacy vsyscall page is
 //! still present (it cannot be unmapped); its emulation goes through seccomp
 //! like a real syscall, so it is trapped and emulated as well.
 //!
@@ -213,11 +283,27 @@
 //!   host kernel would parse an untrusted ELF file and build the stack, and
 //!   the core could not own the address space layout.
 //! * **Answering a notification with "continue"**
-//!   (`SECCOMP_USER_NOTIF_FLAG_CONTINUE`) or injecting fds
-//!   (`SECCOMP_IOCTL_NOTIF_ADDFD`) for the fast path. Either would let the
-//!   host run something the app chose; K only ever answers a notification
-//!   with a return value, and its own filter does not allow the `ADDFD`
-//!   `ioctl`.
+//!   (`SECCOMP_USER_NOTIF_FLAG_CONTINUE`), or with an fd the app keeps
+//!   (`SECCOMP_IOCTL_NOTIF_ADDFD` as the result of an emulated `open`, say).
+//!   The first would let the host run something the app chose, the second
+//!   would leave app code running with a host fd. K only ever answers a
+//!   notification with a return value. Its one use of `ADDFD` is not an
+//!   answer, and the fd is gone before the app runs again (see "Image
+//!   files mapped at run time").
+//! * **An injected `recvmsg` of an `SCM_RIGHTS` message** for image files
+//!   mapped at run time, instead of `ADDFD`. It needs no new `ioctl`, but
+//!   its `msghdr` and buffers are in app memory, writable (the host writes
+//!   the results there), and a task that shares the memory can change them
+//!   while the host reads them. What it can redirect stays in the app's
+//!   own memory, but K could no longer be sure which file it got, or
+//!   whether: a message that a disturbed call left in the queue is the
+//!   next call's file. And the socket it comes from must stay open in
+//!   every app process, inherited by its forks (which then share one
+//!   queue), while app code runs: both of the first two rules would go. A
+//!   channel kept open from spawn is that same socket.
+//! * **An injected `pidfd_getfd`** for the same purpose takes only
+//!   registers, but the app process would need a pidfd of K and the right
+//!   to ptrace it. K is non-dumpable so that nobody has that right.
 //! * **`fork` by spawning a fresh stub and copying memory through K** (U2).
 //!   It needs no injected `clone`, but copies every page of the parent on
 //!   every `fork` (a CPython `subprocess` would copy tens of megabytes) and
@@ -377,12 +463,15 @@ pub const MAX_KEPT: usize = 2;
 /// the app process under the same numbers, close-on-exec or not: the memfd
 /// of a warm-clone snapshot (see `snapshot`), or the image files of the
 /// program being loaded, which the kernel process maps into it by
-/// injection and then closes, before any app code runs.
+/// injection and then closes, before any app code runs. `notify` gives it
+/// the notification fast path, and `file_mmap` on top of that makes its
+/// `mmap` of files a notification (see `filter::notify`).
 pub fn spawn(
     arch: Arch,
     stub_fd: BorrowedFd<'_>,
     keep: &[BorrowedFd<'_>],
     notify: bool,
+    file_mmap: bool,
 ) -> io::Result<Spawned> {
     if keep.len() > MAX_KEPT {
         return Err(io::Error::other("too many fds to hand over"));
@@ -394,6 +483,11 @@ pub fn spawn(
     let sendmsg_nr = arch
         .syscall_nr(Sysno::Sendmsg)
         .expect("sendmsg exists on every architecture");
+
+    let file_mmap_nr = arch
+        .syscall_nr(Sysno::Mmap)
+        .filter(|_| file_mmap)
+        .map(|nr| nr as u32);
 
     // Everything C needs is prepared before the fork.
     let empty = CString::default();
@@ -413,6 +507,7 @@ pub fn spawn(
         filter::notify(
             audit,
             &filter::trace_numbers(arch),
+            file_mmap_nr,
             sendmsg_nr as u32,
             h.child.as_raw_fd() as u32,
             arch == Arch::X86_64,

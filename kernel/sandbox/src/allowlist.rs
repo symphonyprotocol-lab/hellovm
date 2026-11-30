@@ -107,7 +107,8 @@ pub fn entries(stub_fd: i32, tcp: bool, warm: bool) -> Vec<Entry> {
         allow(SYS_ppoll),
         checked(SYS_fcntl, vec![one_of(1, &fcntls)]),
         // Terminals, and the listeners of the app processes' seccomp
-        // filters (receiving and answering notifications).
+        // filters (receiving and answering notifications, and opening an
+        // image file in a task that waits for an answer).
         checked(
             SYS_ioctl,
             vec![Check::OneOf(
@@ -275,10 +276,16 @@ const KVM_KICK_SIGNAL: c_int = SIGURG;
 /// The `ioctl`s on a seccomp listener (`linux/seccomp.h`, the same
 /// numbers on every architecture): `SECCOMP_IOCTL_NOTIF_RECV`
 /// (`_IOWR('!', 0, struct seccomp_notif)`), `SECCOMP_IOCTL_NOTIF_SEND`
-/// (`_IOWR('!', 1, struct seccomp_notif_resp)`) and
-/// `SECCOMP_IOCTL_NOTIF_SET_FLAGS` (`_IOW('!', 4, __u64)`). Never
-/// `SECCOMP_IOCTL_NOTIF_ADDFD`: K puts no fd into an app process.
-pub const SECCOMP_NOTIF_IOCTLS: [u32; 3] = [0xc050_2100, 0xc018_2101, 0x4008_2104];
+/// (`_IOWR('!', 1, struct seccomp_notif_resp)`),
+/// `SECCOMP_IOCTL_NOTIF_ADDFD` (`_IOW('!', 3, struct seccomp_notif_addfd)`)
+/// and `SECCOMP_IOCTL_NOTIF_SET_FLAGS` (`_IOW('!', 4, __u64)`).
+///
+/// `ADDFD` opens one of K's fds in an app process that waits on that
+/// listener. K does that with image files only, for the length of one
+/// injected `mmap` (see `hellovm-platform-seccomp`'s `spawn`). A filter
+/// cannot see which fd the argument names, and need not: code that took
+/// over K can already give an app process every fd K has, by forking it.
+pub const SECCOMP_NOTIF_IOCTLS: [u32; 4] = [0xc050_2100, 0xc018_2101, 0x4018_2103, 0x4008_2104];
 
 /// The terminal `ioctl`s both lists allow on any fd.
 const TERMINAL_IOCTLS: [u32; 6] = [
