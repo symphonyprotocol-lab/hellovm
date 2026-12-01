@@ -482,6 +482,8 @@ impl Plane {
     pub fn start_node(&mut self, i: usize) {
         let mut cmd = Command::new(&self.noded_bin);
         cmd.arg("--config").arg(self.node_config(i));
+        // Only a template's `map_image_files` turns this on, not this.
+        cmd.env("HELLOVM_SECCOMP_MAP_FILES", "1");
         self.nodes[i].service = Some(Service::start(cmd, "hellovm-noded"));
     }
 

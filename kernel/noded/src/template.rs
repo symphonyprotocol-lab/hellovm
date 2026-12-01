@@ -24,6 +24,10 @@ use crate::config::{SandboxMode, TemplateConfig};
 /// Set when noded shuts down: no more templates are started.
 pub static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
+/// Whether `hellovm` maps image files (`1`) or copies them, see
+/// `hellovm-platform-seccomp`.
+const MAP_FILES_ENV: &str = "HELLOVM_SECCOMP_MAP_FILES";
+
 /// How long a template may take from start to frozen.
 const START_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -146,6 +150,8 @@ impl Template {
             cmd.arg("--egress").arg(egress);
         }
         cmd.arg("--fs-limit").arg((c.fs_limit_mb << 20).to_string());
+        // Whatever noded's own environment says.
+        cmd.env(MAP_FILES_ENV, if c.map_image_files { "1" } else { "0" });
         for (k, v) in &c.env {
             cmd.arg("--env").arg(format!("{k}={v}"));
         }
@@ -392,6 +398,31 @@ fn follow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the template's configuration turns the mapping of image files
+    /// on, not what noded was started with.
+    #[test]
+    fn templates_are_told_whether_to_map_files() {
+        for (rest, value) in [
+            ("", "0"),
+            (r#","tenant":"acme""#, "0"),
+            (r#","tenant":"acme","map_image_files":true"#, "1"),
+        ] {
+            let text = format!(r#"{{"name":"p","root":"/"{rest}}}"#);
+            let config: TemplateConfig = serde_json::from_str(&text).unwrap();
+            let template = Template::new(config, PathBuf::from("/nonexistent/p.sock"));
+            let cmd = template.command(Path::new("/bin/hellovm"), None);
+            let set: Vec<_> = cmd
+                .get_envs()
+                .filter(|(k, _)| *k == MAP_FILES_ENV)
+                .collect();
+            assert_eq!(
+                set,
+                [(MAP_FILES_ENV.as_ref(), Some(value.as_ref()))],
+                "{rest}"
+            );
+        }
+    }
 
     #[test]
     fn stale_sockets_are_removed_and_live_ones_kept() {

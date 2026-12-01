@@ -119,7 +119,8 @@
 //!
 //! # Image files mapped at run time
 //!
-//! An app's `mmap` of an unmodified image file (a shared library, above
+//! Only with `HELLOVM_SECCOMP_MAP_FILES=1` (see "What this costs"). An
+//! app's `mmap` of an unmodified image file (a shared library, above
 //! all) is answered by mapping the host's file, not by a copy. That needs
 //! K's fd of the file in a process that is already running app code, for
 //! the length of one injected `mmap`. Three rules must hold: injected
@@ -197,7 +198,9 @@
 //!
 //! What this costs:
 //!
-//! * K's own seccomp filter must allow `ADDFD`. It can check the request
+//! * K's own seccomp filter must allow `ADDFD`, and `fstatfs` to look at
+//!   the file. (Only where files are mapped: without that, it allows
+//!   neither.) It can check the request
 //!   but not which fd it names. That gives code that took over K nothing
 //!   new: it can already fork a child that inherits every fd of K and
 //!   trace it, and make any app process execute any syscall (README,
@@ -208,9 +211,10 @@
 //! * Sandboxes that use the same image file share its page cache pages, as
 //!   containers do, where copies shared nothing. Timing attacks on shared
 //!   cache lines (Flush+Reload) between them become possible, for example
-//!   on the code of a cryptographic library. (Mapping the executable
-//!   already allowed this for executables.) `HELLOVM_SECCOMP_MAP_FILES=0`
-//!   copies everything instead.
+//!   on the code of a cryptographic library. Mapping executables at
+//!   `execve` does the same. That is why both are off by default: the
+//!   files are copied. They are for sandboxes of tenants that trust each
+//!   other, or of one tenant that no other shares the image's files with.
 //!
 //! Without notifications (an older host, `HELLOVM_SECCOMP_NOTIF=0`), on a
 //! host whose `ADDFD` cannot be relied on (in general before Linux 5.14,

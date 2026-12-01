@@ -1,6 +1,8 @@
-//! File mappings end to end: the app sees the same whether the platform
-//! maps the image file (the default) or the kernel copies it, and a
-//! dynamically linked program's libraries do not cost each process a copy.
+//! File mappings end to end: the app sees the same whether the kernel
+//! copies an image file (the default) or the platform maps it. By default
+//! nothing is mapped from image files, whose pages other sandboxes could
+//! share. Where they are mapped, a dynamically linked program's libraries
+//! do not cost each process a copy.
 
 #![cfg(target_os = "linux")]
 
@@ -17,13 +19,16 @@ use hellovm_test_guest as guest;
 /// Must match `test-guest/c/mapfile.c`.
 const SIZE: usize = 24 * 4096 + 1234;
 
+/// Turns the mapping of image files on.
+const MAP: (&str, &str) = ("HELLOVM_SECCOMP_MAP_FILES", "1");
+
 /// Everything mapped; the libraries copied (no notifications, so nothing
 /// can be handed to a running process; this is also what an older host
-/// does); everything copied.
+/// does); everything copied (the default).
 const MODES: [(&str, &[(&str, &str)]); 3] = [
-    ("mapped", &[]),
-    ("libraries copied", &[("HELLOVM_SECCOMP_NOTIF", "0")]),
-    ("all copied", &[("HELLOVM_SECCOMP_MAP_FILES", "0")]),
+    ("mapped", &[MAP]),
+    ("libraries copied", &[MAP, ("HELLOVM_SECCOMP_NOTIF", "0")]),
+    ("all copied", &[]),
 ];
 
 fn hellovm(root: &Path, env: &[(&str, &str)], argv: &[&str]) -> Command {
@@ -173,6 +178,43 @@ fn libraries_are_not_copied_into_every_process() {
             kbs.push(kb);
         }
         assert!(kbs[0] < kbs[1] && kbs[1] <= kbs[2], "{}: {kbs:?}", argv[0]);
+    }
+}
+
+/// The files a process has mapped, by its host memory map: its image
+/// files, not the kernel's own memfds (the stub, shared anonymous memory).
+fn mapped_files(maps: &str) -> Vec<&str> {
+    maps.lines()
+        .filter_map(|line| line.split_whitespace().nth(5))
+        .filter(|name| name.starts_with('/'))
+        .filter(|name| !name.starts_with("/memfd:") && !name.starts_with("/dev/zero"))
+        .collect()
+}
+
+/// Sandboxes share no pages of image files unless that is asked for, and
+/// nothing but `1` asks for it.
+#[test]
+fn by_default_no_image_file_is_mapped() {
+    let sleep = ["/bin/sleep", "60"];
+    if !Path::new(sleep[0]).exists() {
+        common::skip_or_fail(sleep[0]);
+        return;
+    }
+    let (_, mapped) = settled(&[MAP], &sleep);
+    if mapped.is_empty() {
+        println!("not allowed to read the app process's maps: nothing to compare");
+        return;
+    }
+    assert!(!mapped_files(&mapped).is_empty(), "{mapped}");
+    let mut off: Vec<&[(&str, &str)]> = vec![&[]];
+    let others = ["", "0", "true", "01"].map(|value| [(MAP.0, value)]);
+    off.extend(others.iter().map(|env| env.as_slice()));
+    for env in off {
+        let (_, maps) = settled(env, &sleep);
+        assert!(
+            !maps.is_empty() && mapped_files(&maps).is_empty(),
+            "{env:?}: {maps}"
+        );
     }
 }
 
