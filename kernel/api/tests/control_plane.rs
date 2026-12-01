@@ -215,6 +215,33 @@ fn each_tenant_has_a_template_of_its_own() {
     );
 }
 
+/// A deleted sandbox is gone at once (`404`, not `410`), and no longer
+/// counts, however the node's lists of its sandboxes, asked for all the
+/// time here, overlap with the deletes.
+#[test]
+fn a_deleted_sandbox_is_gone_at_once() {
+    let Some(plane) = Plane::start(PlaneOptions {
+        acme_max: 1,
+        api_extra: json!({"reconcile_interval": 0.1}),
+        ..PlaneOptions::default()
+    }) else {
+        return;
+    };
+    for round in 0..150 {
+        // One at a time: the one before must not count any more.
+        let id = id_of(&plane.create(ACME, json!({})));
+        // At all points between two lists.
+        std::thread::sleep(Duration::from_millis(round * 7 % 100));
+        assert_eq!(plane.delete(ACME, &id), 204, "round {round}");
+        let r = plane.call(ACME, "GET", &format!("/v1/sandboxes/{id}"), b"");
+        assert_eq!(
+            (r.status, r.code().as_str()),
+            (404, "sandbox_not_found"),
+            "round {round}"
+        );
+    }
+}
+
 /// With as many tenants' templates as there may be, one without sandboxes
 /// makes room, and one with sandboxes never does.
 #[test]
