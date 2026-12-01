@@ -364,12 +364,14 @@ fn map_trampoline<P: Platform + ?Sized>(
     }
     let page = mm.page_size();
     let addr = mm.free_area(page, page).ok_or(Errno(ENOMEM))?;
-    mm.map_fixed(space, addr, page, Prot::RW, VmaKind::Vdso)?;
+    mm.map_fixed(space, addr, page, Prot::RW, VmaKind::Vdso)
+        .map_err(|err| err.errno())?;
     use crate::platform::AppMemory;
     space
         .write(addr, &signal::AARCH64_TRAMPOLINE)
         .map_err(|_| Errno(ENOMEM))?;
-    mm.mprotect(space, addr, page, u64::from(Prot::READ.union(Prot::EXEC).0))?;
+    mm.mprotect(space, addr, page, u64::from(Prot::READ.union(Prot::EXEC).0))
+        .map_err(|err| err.errno())?;
     Ok(addr)
 }
 
