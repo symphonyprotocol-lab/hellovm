@@ -986,6 +986,7 @@ mod tests {
             tenant: None,
             pid: None,
             memory_limit_bytes: Some(1 << 20),
+            tenants: Vec::new(),
         };
         let mut s = status();
         s.cpus = MAX_CPUS + 1;

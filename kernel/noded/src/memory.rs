@@ -114,7 +114,7 @@ pub fn ticks_per_second() -> u64 {
     }
 }
 
-fn private_bytes(pid: u32) -> Option<u64> {
+pub(crate) fn private_bytes(pid: u32) -> Option<u64> {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     let mut kib = 0u64;
     let mut found = false;

@@ -2747,6 +2747,7 @@ hellovm-api --config /etc/hellovm/api.json &
 {"node": "node-1", "listen": "127.0.0.1:7071", "token_file": "/etc/hellovm/node.token",
  "hellovm": "/usr/local/bin/hellovm", "state_dir": "/run/hellovm-noded",
  "egress": "/run/hellovm/egress/egress.sock", "max_sandboxes": 64, "max_memory_mb": 16384,
+ "max_tenant_templates": 32, "template_idle_timeout": 600,
  "egress_stats": {"socket": "/run/hellovm/egress-stats/stats.sock",
                   "token_file": "/etc/hellovm/egress-stats.token"},
  "templates": [{"name": "python", "root": "/", "python": "/usr/bin/python3",
@@ -2949,6 +2950,44 @@ are `sb-` and 128 random bits (`getentropy`). A tenant's sandboxes and
 creations in progress count against its `max_sandboxes` (`429` past
 it). Tokens are compared in constant time, all of them on every request.
 
+*Template processes and tenants* (`kernel/noded/src/pool.rs`). All clones
+of one template process map its snapshot copy-on-write, so they share
+memory pages, code included. Between tenants, that would allow
+cache-timing attacks (Flush+Reload). By default, therefore, no template
+process serves two tenants:
+
+| Template in the configuration | Processes |
+|---|---|
+| no `tenant` (default) | one per tenant that uses it, and a spare that belongs to nobody yet |
+| `"tenant": "acme"` | one, for that tenant only |
+| no `tenant`, `"share_between_tenants": true` | one for every tenant: only for tenants that trust each other |
+
+- **Starting:** the first sandbox a tenant creates from a template takes
+  the spare, which is that tenant's from then on, and noded starts
+  another. A spare that is ready adds no waiting. If it is still starting,
+  the create waits up to 5 s, then answers `503 template_not_ready` (at
+  once if that template has never become ready since noded started). A
+  tenant's process never goes to another tenant or becomes the spare
+  again.
+- **Ending:** a process cannot end while it has sandboxes, because its
+  clones die with it. One without sandboxes ends after
+  `template_idle_timeout` seconds (default 600), or earlier to make room
+  (the one idle longest first). If one dies, its sandboxes are gone, and
+  the tenant's next sandbox takes the spare.
+- **Limits:** tenants can have at most `max_tenant_templates` processes of
+  their own on a node (default 32). When all of those have sandboxes,
+  another tenant's create gets `503 node_full`. Every template process
+  counts towards `max_memory_mb`, the spares too, with its private memory
+  and its whole snapshot. When memory runs out, processes without
+  sandboxes are stopped first, except spares and the single processes of
+  the last two kinds in the table.
+
+This covers template snapshots only. Sandboxes of different tenants whose
+templates use the same image files still share those files' pages,
+because the seccomp platform maps image files by default (see **Memory of
+an app process**). `HELLOVM_SECCOMP_MAP_FILES=0` in noded's environment
+turns that off.
+
 *Egress.* `noded` passes `--egress` to every template, and gives each
 clone a sandbox id for the proxy: the first 64 bits of the sandbox id,
 so the `sandbox=` field of the proxy's audit lines is `egress_id`, the
@@ -3076,9 +3115,11 @@ sandboxes keep their state (tested, with three nodes too).
 `noded`: its templates die with it (`PR_SET_PDEATHSIG`) and their clones
 with them, so its sandboxes are gone; the next `noded` removes the
 stale sockets, starts the templates again, and the API drops the lost
-sandboxes at its next reconciliation (tested). A template that dies is
-started again at once (if it had run a minute; otherwise after a delay
-that doubles up to 30 s), and its sandboxes are gone (tested). Keeping
+sandboxes at its next reconciliation (tested). When a template process
+dies, its sandboxes are gone (tested). A spare, or a template's only
+process, is started again at once if it had run a minute, otherwise after
+a delay that doubles up to 30 s. A tenant's own process is not: the
+tenant's next sandbox takes the spare (tested). Keeping
 sandboxes across a `noded` restart would need the templates and the
 clones' control connections to outlive it (an fd store, re-adoption):
 not done.
@@ -3087,13 +3128,18 @@ not done.
 sandbox on one of them (`kernel/api/src/nodes.rs`).
 
 *What a node reports.* `GET /v1/node` on `noded`: its templates (name,
-ready, the tenant of a template that is not shared), `sandboxes` and
+the tenant of one configured for a tenant, whether its spare or only
+process is ready, and the `tenants` that have a process of their own,
+each with its pid and how many sandboxes use it), `sandboxes` and
 `creating` (both count against its `max_sandboxes`), `memory_bytes` (the
-private memory of all its sandboxes, as last measured) and
+private memory of all its sandboxes and template processes, with the
+templates' snapshots, as last measured) and
 `memory_limit_bytes` (`max_memory_mb` in its configuration; by default
 the host's memory, `MemTotal`), and `draining`. `noded` refuses a
-create (`503`) when it is full by count, when its sandboxes hold
-`memory_limit_bytes` or more, and while it drains.
+create (`503`) when it is full by count, when `memory_bytes` is at
+`memory_limit_bytes` or more and stopping idle template processes does
+not help, when there is no template process for the tenant (see
+**Template processes and tenants**), and while it drains.
 
 *Node states.* The API probes every node every `reconcile_interval`,
 each on a thread of its own (a slow node does not delay the others):

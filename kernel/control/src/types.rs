@@ -494,15 +494,29 @@ pub struct WriteResult {
 pub struct TemplateStatus {
     pub name: String,
     pub ready: bool,
-    /// How often it was (re)started.
+    /// How many processes of it were started.
     pub starts: u64,
-    /// The one tenant it serves, if it is not shared.
+    /// The one tenant it is for, if it is configured for one.
     pub tenant: Option<String>,
-    /// The template's `hellovm` process, while it runs.
+    /// The template's `hellovm` process that belongs to no tenant yet or
+    /// (a template for one tenant, or shared between them) the only one,
+    /// while it runs. `ready` is about this one.
     pub pid: Option<u32>,
     /// A sandbox of it is removed when its private memory goes over this.
     #[serde(default)]
     pub memory_limit_bytes: Option<u64>,
+    /// The tenants that have a process of it of their own.
+    #[serde(default)]
+    pub tenants: Vec<TenantTemplate>,
+}
+
+/// A tenant's own process of a template.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TenantTemplate {
+    pub tenant: String,
+    pub pid: Option<u32>,
+    /// Its sandboxes, those being created included.
+    pub sandboxes: usize,
 }
 
 /// `GET /v1/node`: what a node offers, and its load.
@@ -515,9 +529,10 @@ pub struct NodeStatus {
     /// Sandboxes being created (they count against `max_sandboxes`).
     pub creating: usize,
     pub max_sandboxes: usize,
-    /// The private memory of all its sandboxes, as last measured.
+    /// The private memory of all its sandboxes and template processes
+    /// (their snapshots included), as last measured.
     pub memory_bytes: u64,
-    /// What its sandboxes may use together: no sandbox is created while
+    /// What they may use together: no sandbox is created while
     /// `memory_bytes` is at or over it.
     pub memory_limit_bytes: u64,
     /// Whether it refuses new sandboxes (its sandboxes run on).

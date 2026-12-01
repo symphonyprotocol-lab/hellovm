@@ -27,6 +27,213 @@ fn eventually(limit: Duration, what: &str, mut check: impl FnMut() -> bool) {
     }
 }
 
+/// The process of template `python` that acme's sandboxes are made from.
+fn acme_template(plane: &Plane) -> Option<i32> {
+    let status = plane.node_call("GET", "/v1/node").json();
+    let templates = status["templates"].as_array().unwrap();
+    let python = templates.iter().find(|t| t["name"] == "python").unwrap();
+    let pid = if plane.shared {
+        tenant_template(python, "acme")?.0.into()
+    } else {
+        python["pid"].as_i64()?
+    };
+    Some(pid as i32)
+}
+
+/// The pid of `tenant`'s own process of a template and how many sandboxes
+/// use it, by a node's status.
+fn tenant_template(template: &Value, tenant: &str) -> Option<(i32, u64)> {
+    let tenants = template["tenants"].as_array().unwrap();
+    let own = tenants.iter().find(|t| t["tenant"] == tenant)?;
+    Some((own["pid"].as_i64()? as i32, own["sandboxes"].as_u64()?))
+}
+
+/// The processes whose parent is `pid`.
+fn children(pid: i32) -> Vec<i32> {
+    let parent = |p: i32| {
+        let stat = std::fs::read_to_string(format!("/proc/{p}/stat")).ok()?;
+        let (_, rest) = stat.rsplit_once(')')?;
+        rest.split_whitespace().nth(1)?.parse::<i32>().ok()
+    };
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .filter(|&p| parent(p) == Some(pid))
+        .collect()
+}
+
+/// The snapshots (by inode) that the processes below template process
+/// `pid` map. Empty if this user may not look.
+fn snapshots(pid: i32) -> std::collections::BTreeSet<String> {
+    let mut found = std::collections::BTreeSet::new();
+    let mut stack = children(pid);
+    while let Some(pid) = stack.pop() {
+        stack.extend(children(pid));
+        let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default();
+        for line in maps
+            .lines()
+            .filter(|l| l.contains("memfd:hellovm-snapshot"))
+        {
+            found.extend(line.split_whitespace().nth(4).map(str::to_string));
+        }
+    }
+    found
+}
+
+/// By default no two tenants' sandboxes are made from the same template
+/// process, so they share no pages of its snapshot. A tenant's process
+/// ends once it was without sandboxes for a while, and no other.
+#[test]
+fn each_tenant_has_a_template_of_its_own() {
+    let Some(plane) = Plane::start(PlaneOptions {
+        node_extra: vec![json!({"template_idle_timeout": 2})],
+        ..PlaneOptions::default()
+    }) else {
+        return;
+    };
+    if !plane.shared {
+        eprintln!("no Landlock: a template without a tenant cannot run here");
+        return;
+    }
+    let python = || plane.node_call("GET", "/v1/node").json()["templates"][0].clone();
+    let acme: Vec<String> = (0..2)
+        .map(|_| id_of(&plane.create(ACME, json!({}))))
+        .collect();
+    // This needs the next process, which may still be starting.
+    let beta = id_of(&plane.create(BETA, json!({})));
+    plane.sh(BETA, &beta, "echo mine > /home/sandbox/mark");
+    let now = python();
+    let own = |tenant| {
+        tenant_template(&now, tenant)
+            .unwrap_or_else(|| panic!("{tenant} has none of its own: {now}"))
+    };
+    let ((acme_pid, acme_users), (beta_pid, beta_users)) = (own("acme"), own("beta"));
+    assert_eq!((acme_users, beta_users), (2, 1));
+    assert_ne!(acme_pid, beta_pid);
+    let status = plane.wait_templates(3);
+    let spare = status["templates"][0]["pid"].as_i64().unwrap() as i32;
+    assert!(spare != acme_pid && spare != beta_pid);
+    // Each sandbox's kernel process is a child of its tenant's template.
+    assert_eq!(children(acme_pid).len(), 2);
+    assert_eq!(children(beta_pid).len(), 1);
+    assert_eq!(children(spare).len(), 0);
+    let (ours, theirs) = (snapshots(acme_pid), snapshots(beta_pid));
+    if ours.is_empty() || theirs.is_empty() {
+        println!("not allowed to read the app processes' maps: snapshots not compared");
+    } else {
+        // acme's two sandboxes share one, and beta has another.
+        assert_eq!((ours.len(), theirs.len()), (1, 1));
+        assert!(ours.is_disjoint(&theirs), "{ours:?} {theirs:?}");
+        println!("snapshots: acme {ours:?}, beta {theirs:?}");
+    }
+    // The template processes count as memory in use, also the spare.
+    eventually(
+        Duration::from_secs(5),
+        "the templates' memory is missing",
+        || {
+            let status = plane.node_call("GET", "/v1/node").json();
+            let sandboxes: u64 = [(ACME, &acme[0]), (ACME, &acme[1]), (BETA, &beta)]
+                .iter()
+                .map(|(token, id)| {
+                    let info = plane.call(token, "GET", &format!("/v1/sandboxes/{id}"), b"");
+                    info.json()["memory_bytes"].as_u64().unwrap()
+                })
+                .sum();
+            status["memory_bytes"].as_u64().unwrap() > sandboxes + 3 * (8 << 20)
+        },
+    );
+
+    // beta's template ends after its last sandbox, not acme's, which is
+    // still in use, nor the spare.
+    assert_eq!(plane.delete(BETA, &beta), 204);
+    eventually(
+        Duration::from_secs(15),
+        "beta's idle template remains",
+        || {
+            tenant_template(&python(), "beta").is_none()
+                && std::fs::metadata(format!("/proc/{beta_pid}")).is_err()
+        },
+    );
+    let now = python();
+    assert_eq!(tenant_template(&now, "acme"), Some((acme_pid, 2)));
+    assert_eq!(now["pid"], spare);
+    assert_eq!(plane.sh(ACME, &acme[0], "echo alive")["stdout"], "alive\n");
+    // Its next sandbox is made from a new one.
+    let beta = id_of(&plane.create(BETA, json!({})));
+    let (pid, _) = tenant_template(&python(), "beta").unwrap();
+    assert_eq!(pid, spare);
+    assert_eq!(
+        plane.sh(
+            BETA,
+            &beta,
+            "cat /home/sandbox/mark 2>/dev/null || echo none"
+        )["stdout"],
+        "none\n"
+    );
+}
+
+/// With as many tenants' templates as there may be, one without sandboxes
+/// makes room, and one with sandboxes never does.
+#[test]
+fn a_template_in_use_never_makes_room() {
+    let Some(plane) = Plane::start(PlaneOptions {
+        node_extra: vec![json!({"max_tenant_templates": 1})],
+        ..PlaneOptions::default()
+    }) else {
+        return;
+    };
+    if !plane.shared {
+        eprintln!("no Landlock: a template without a tenant cannot run here");
+        return;
+    }
+    let python = || plane.node_call("GET", "/v1/node").json()["templates"][0].clone();
+    let acme = id_of(&plane.create(ACME, json!({})));
+    plane.wait_templates(2);
+    let r = plane.call_json(BETA, "POST", "/v1/sandboxes", json!({"template": "python"}));
+    assert_eq!((r.status, r.code().as_str()), (503, "node_full"));
+    assert_eq!(plane.sh(ACME, &acme, "echo alive")["stdout"], "alive\n");
+    // The tenant that has it can go on using it.
+    let second = id_of(&plane.create(ACME, json!({})));
+    assert_eq!(plane.delete(ACME, &acme), 204);
+    let r = plane.call_json(BETA, "POST", "/v1/sandboxes", json!({"template": "python"}));
+    assert_eq!((r.status, r.code().as_str()), (503, "node_full"));
+    assert_eq!(plane.delete(ACME, &second), 204);
+    eventually(Duration::from_secs(10), "acme's sandbox remains", || {
+        tenant_template(&python(), "acme").is_some_and(|(_, users)| users == 0)
+    });
+    let beta = id_of(&plane.create(BETA, json!({})));
+    assert_eq!(plane.sh(BETA, &beta, "echo mine")["stdout"], "mine\n");
+    let now = python();
+    assert!(tenant_template(&now, "acme").is_none());
+    assert_eq!(tenant_template(&now, "beta").unwrap().1, 1);
+}
+
+/// Only `share_between_tenants` makes one process serve several tenants.
+#[test]
+fn a_template_can_be_shared_on_purpose() {
+    let Some(plane) = Plane::start(PlaneOptions {
+        template_extra: json!({"share_between_tenants": true}),
+        ..PlaneOptions::default()
+    }) else {
+        return;
+    };
+    if !plane.shared {
+        eprintln!("no Landlock: a template without a tenant cannot run here");
+        return;
+    }
+    for token in [ACME, BETA] {
+        let id = id_of(&plane.create(token, json!({})));
+        assert_eq!(plane.sh(token, &id, "echo hi")["stdout"], "hi\n");
+    }
+    let python = plane.node_call("GET", "/v1/node").json()["templates"][0].clone();
+    assert!(python["tenants"].as_array().unwrap().is_empty() && python["starts"] == 1);
+    let pid = python["pid"].as_i64().unwrap() as i32;
+    assert_eq!(children(pid).len(), 2);
+    let shared = snapshots(pid);
+    assert!(shared.len() <= 1, "{shared:?}");
+}
+
 #[test]
 fn sandboxes_through_the_api() {
     let Some(plane) = Plane::start(PlaneOptions::default()) else {
@@ -577,16 +784,9 @@ fn restarts_of_the_template_noded_and_api() {
     let r = plane.call_json(ACME, "POST", "/v1/sandboxes", json!({"template": "python"}));
     assert_eq!(r.status, 429);
 
-    // The template dies: noded starts it again; its clones are gone.
-    let status = plane.node_call("GET", "/v1/node").json();
-    let template = status["templates"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["name"] == "python")
-        .unwrap()
-        .clone();
-    let pid = template["pid"].as_u64().unwrap() as i32;
+    // The tenant's template dies: its clones are gone, and the next
+    // sandbox is made from another process.
+    let pid = acme_template(&plane).unwrap();
     // SAFETY: plain kill of a process of this test's user.
     unsafe { libc::kill(pid, libc::SIGKILL) };
     eventually(
@@ -597,14 +797,7 @@ fn restarts_of_the_template_noded_and_api() {
             matches!(r.status, 404 | 410)
         },
     );
-    let status = plane.wait_templates(2);
-    let restarted = status["templates"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["name"] == "python")
-        .unwrap();
-    assert_ne!(restarted["pid"].as_u64().unwrap() as i32, pid);
+    plane.wait_templates(2);
     eventually(
         Duration::from_secs(10),
         "the API still counts the dead sandboxes",
@@ -617,13 +810,15 @@ fn restarts_of_the_template_noded_and_api() {
     );
     let second = id_of(&plane.create(ACME, json!({})));
     assert_eq!(plane.sh(ACME, &second, "echo after")["stdout"], "after\n");
+    let restarted = acme_template(&plane).unwrap();
+    assert_ne!(restarted, pid);
 
     // noded dies hard: its templates die with it and leave their sockets.
     plane.noded().kill();
     eventually(
         Duration::from_secs(10),
         "the template outlived noded",
-        || std::fs::read_to_string(format!("/proc/{}/stat", restarted["pid"])).is_err(),
+        || std::fs::read_to_string(format!("/proc/{restarted}/stat")).is_err(),
     );
     let left: Vec<_> = std::fs::read_dir(&sockets).unwrap().flatten().collect();
     assert!(!left.is_empty(), "the dead templates' sockets");

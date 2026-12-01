@@ -14,6 +14,8 @@ pub mod memory;
 pub mod node;
 pub mod output;
 #[cfg(target_os = "linux")]
+pub mod pool;
+#[cfg(target_os = "linux")]
 pub mod server;
 #[cfg(target_os = "linux")]
 pub mod template;
