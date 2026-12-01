@@ -3216,9 +3216,12 @@ omits the sandboxes of unreachable nodes.
 
 *Templates across nodes.* `GET /v1/templates` answers from the last
 reports, not by asking every node: a template is listed when some node
-has it (for this tenant), and `ready` when it is ready on a node that
-takes sandboxes now, so a create of a template listed as ready is not
-refused for want of one (it may still be for want of room).
+has it (for this tenant), and `ready` when it is ready for this tenant on
+a node that takes sandboxes now, so a create of a template listed as
+ready is not refused for want of one (it may still be for want of room,
+or because the report was out of date). It is ready for a tenant that has
+a process of its own there, also while the next spare starts, and for the
+others when the spare, or the template's only process, is ready.
 
 *Draining.* `POST /admin/v1/nodes/{name}/drain` (below) tells the node,
 which refuses new sandboxes from then on; its sandboxes run to their
