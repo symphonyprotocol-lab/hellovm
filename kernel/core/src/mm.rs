@@ -25,7 +25,9 @@ use std::collections::BTreeMap;
 use std::fs::File;
 
 use crate::errno::{Errno, SysResult, EEXIST, EFAULT, EINVAL, ENOMEM};
-use crate::platform::{AddressSpace, AddressSpaceInfo, AppMemory, GuestAddr, Prot, Sharing};
+use crate::platform::{
+    AddressSpace, AddressSpaceInfo, AppMemory, GuestAddr, PlatformError, Prot, Sharing,
+};
 
 /// `mmap` flags (identical on x86_64 and aarch64).
 pub const MAP_SHARED: u64 = 0x01;
@@ -213,6 +215,23 @@ fn platform_failed<E: std::fmt::Display>(what: &str) -> impl FnOnce(E) -> Errno 
     }
 }
 
+/// Why [`Mm::mmap_image`] did not map a file.
+#[derive(Debug)]
+pub enum MapImageError {
+    /// For the app: there is something wrong with its arguments, or no
+    /// room.
+    Errno(Errno),
+    /// The task is lost ([`PlatformError::task_lost`]), so there is nobody
+    /// to copy the file for. The sandbox ends with this error.
+    Lost(PlatformError),
+}
+
+impl From<Errno> for MapImageError {
+    fn from(errno: Errno) -> Self {
+        MapImageError::Errno(errno)
+    }
+}
+
 impl Mm {
     /// An empty address space with the platform's reserved ranges.
     pub fn new(info: &AddressSpaceInfo) -> Mm {
@@ -397,8 +416,9 @@ impl Mm {
     /// `whole` bytes of `file` from `offset` (whole pages inside the file)
     /// are mapped from it, and the rest of the mapping is a copy of `tail`,
     /// the file's data after them, and zeros. `None` when the platform did
-    /// not map the file; nothing the app sees is changed yet except, with
-    /// `MAP_FIXED`, what it had there, and the caller copies instead.
+    /// not map the file, but the task is still there: nothing the app sees
+    /// is changed yet except, with `MAP_FIXED`, what it had there, and the
+    /// caller copies instead.
     #[allow(clippy::too_many_arguments)]
     pub fn mmap_image<P: AddressSpace + AppMemory + ?Sized>(
         &mut self,
@@ -409,11 +429,14 @@ impl Mm {
         flags: u64,
         (file, offset, whole): (&File, u64, u64),
         tail: &[u8],
-    ) -> SysResult<Option<GuestAddr>> {
+    ) -> Result<Option<GuestAddr>, MapImageError> {
         let (addr, len, prot) = self.place(addr, len, prot, flags)?;
         debug_assert!(whole > 0 && whole <= len && whole.is_multiple_of(self.page_size));
         // First: it only works on a task nothing was done to yet.
         if let Err(err) = space.map_file(addr, whole, prot, file, offset) {
+            if err.task_lost() {
+                return Err(MapImageError::Lost(err));
+            }
             log::debug!("mapping {addr:#x}+{whole:#x} from an image file failed: {err}");
             return Ok(None);
         }
@@ -427,7 +450,7 @@ impl Mm {
         if whole < len {
             if let Err(err) = self.map_copy(space, addr + whole, len - whole, prot, tail) {
                 let _ = self.unmap_range(space, addr, addr + len);
-                return Err(err);
+                return Err(err.into());
             }
             // One mapping for the app.
             self.vmas.insert(Vma {

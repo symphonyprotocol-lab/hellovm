@@ -12,12 +12,14 @@
 //! process's files in it. The platform does that for one purpose, mapping
 //! an image file into the task, and closes it again before the task runs
 //! app code (see `spawn`, "Image files mapped at run time"). It is not an
-//! answer: the notification stays pending.
+//! answer: the notification stays pending. It is only used on hosts where
+//! that can be relied on (see [`crate::probe`]).
 
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
 use crate::sys;
+use crate::wake::SignalsBlocked;
 
 /// A received notification.
 #[derive(Clone, Copy, Debug)]
@@ -93,11 +95,19 @@ impl Listener {
 
     /// Opens `file` (close-on-exec) in the task that waits for the answer
     /// to notification `id`, which has been received, and returns its
-    /// number there, the lowest free one. An error means the task did not
-    /// get it: the host had it open the fd itself, so when a signal ends
-    /// its wait first the call fails, and when a signal interrupts this
-    /// call the host either withdraws the request or returns its result.
-    /// Needs Linux 5.9 (`EINVAL` before).
+    /// number there, the lowest free one.
+    ///
+    /// Only for hosts that [`crate::probe`] finds reliable. There, an error
+    /// means that the task did not get the fd, and that this call did not
+    /// end its wait. The host has the task open the fd itself. If a signal
+    /// ends the task's wait first, the call fails. If this call is
+    /// interrupted, the host either withdraws the request or returns its
+    /// result.
+    ///
+    /// On older hosts, an interrupted call can send the task back to app
+    /// code. Signals are blocked during the call, in case the probe is
+    /// ever wrong about a host. That cannot replace the probe: freezing
+    /// this process interrupts the call whatever the mask says.
     pub fn add_fd(&self, id: u64, file: BorrowedFd<'_>) -> io::Result<RawFd> {
         let request = sys::SeccompNotifAddfd {
             id,
@@ -106,6 +116,9 @@ impl Listener {
             newfd: 0,
             newfd_flags: libc::O_CLOEXEC as u32,
         };
+        // Until this returns. The wait is short: the task's own wait ends
+        // at once when it is woken, interrupted or killed.
+        let _blocked = SignalsBlocked::new()?;
         loop {
             // SAFETY: ADDFD reads one `struct seccomp_notif_addfd`.
             let ret = unsafe {
@@ -118,6 +131,9 @@ impl Listener {
             if ret >= 0 {
                 return Ok(ret);
             }
+            // `EINTR` comes from waiting for the listener's lock, before
+            // anything is queued. (A request that was queued and then
+            // interrupted is restarted by the host, as no handler runs.)
             let err = io::Error::last_os_error();
             if err.raw_os_error() != Some(libc::EINTR) {
                 return Err(err);

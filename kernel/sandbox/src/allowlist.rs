@@ -284,7 +284,9 @@ const KVM_KICK_SIGNAL: c_int = SIGURG;
 /// listener. K does that with image files only, for the length of one
 /// injected `mmap` (see `hellovm-platform-seccomp`'s `spawn`). A filter
 /// cannot see which fd the argument names, and need not: code that took
-/// over K can already give an app process every fd K has, by forking it.
+/// over K can already give an app process every fd K has, by forking it,
+/// and make a traced process that holds the listener make this `ioctl`.
+/// The entry only lets K make it directly.
 pub const SECCOMP_NOTIF_IOCTLS: [u32; 4] = [0xc050_2100, 0xc018_2101, 0x4018_2103, 0x4008_2104];
 
 /// The terminal `ioctl`s both lists allow on any fd.

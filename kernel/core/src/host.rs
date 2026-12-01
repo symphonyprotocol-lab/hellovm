@@ -237,9 +237,10 @@ pub trait Host {
 
     /// Opens an image file for reading, for the platform to map
     /// ([`crate::platform::AddressSpace::map_file`]), possibly executable.
-    /// Hosts that have no host files to hand out refuse, and so do those
-    /// that do not let this one be mapped executable (a `noexec` mount):
-    /// the app could do less with the mapping than with a copy.
+    /// Hosts that have no host files to hand out refuse. A host also
+    /// refuses a file whose mapping would not be like a copy: one it does
+    /// not let be mapped executable (on a `noexec` mount), or one whose
+    /// mapping could be longer than asked for (on hugetlbfs).
     fn image_open(&mut self, _path: &ImagePath) -> io::Result<std::fs::File> {
         Err(no_image())
     }

@@ -96,6 +96,29 @@ pub fn is_noexec(file: BorrowedFd<'_>) -> io::Result<bool> {
     }
 }
 
+/// Whether `file` is on hugetlbfs. A huge block size alone does not say
+/// so: other file systems report one too.
+pub fn is_hugetlbfs(file: BorrowedFd<'_>) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: an all-zero statfs is a valid out buffer.
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: valid fd and out pointer.
+        if unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // The magic numbers are 32 bits wide; the field's type depends on
+        // the C library.
+        Ok(st.f_type as u32 == libc::HUGETLBFS_MAGIC as u32)
+    }
+    // Nothing maps image files elsewhere.
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        Ok(false)
+    }
+}
+
 /// `readlinkat(dir, name)`; targets longer than 4096 bytes are an error.
 pub fn read_link_at(dir: BorrowedFd<'_>, entry: &[u8]) -> io::Result<Vec<u8>> {
     let entry = name(entry)?;
@@ -190,5 +213,43 @@ mod tests {
         };
         assert_eq!(noexec("/proc/self/status".as_ref()), proc_noexec);
         assert!(!noexec(&std::env::current_exe().unwrap()));
+    }
+
+    #[test]
+    fn hugetlbfs_files_are_recognised() {
+        let hugetlbfs = |path: &std::path::Path| {
+            let file = std::fs::File::open(path).unwrap();
+            super::is_hugetlbfs(file.as_fd()).unwrap()
+        };
+        assert!(!hugetlbfs("/proc/self/status".as_ref()));
+        assert!(!hugetlbfs(&std::env::current_exe().unwrap()));
+        if let Some(file) = super::tests_support::hugetlbfs_file() {
+            assert!(super::is_hugetlbfs(file.as_fd()).unwrap());
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub mod tests_support {
+    use std::fs::File;
+    use std::os::fd::FromRawFd;
+
+    /// An empty file on hugetlbfs: a memfd, which needs no mount, no
+    /// privileges and no reserved huge pages. `None` on a host without
+    /// hugetlbfs.
+    pub fn hugetlbfs_file() -> Option<File> {
+        let flags = libc::MFD_CLOEXEC | libc::MFD_HUGETLB;
+        // SAFETY: a valid C string; on success the fd is new and ours.
+        let file = unsafe {
+            let fd = libc::memfd_create(c"hellovm-huge".as_ptr(), flags);
+            (fd >= 0).then(|| File::from_raw_fd(fd))
+        };
+        if file.is_none() {
+            println!(
+                "no hugetlbfs on this host: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        file
     }
 }

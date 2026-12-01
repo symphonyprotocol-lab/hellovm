@@ -814,6 +814,7 @@ impl<H: Host> Kernel<H> {
             task,
             parked,
             action: None,
+            lost: None,
         }
     }
 
@@ -949,7 +950,7 @@ impl<H: Host> Kernel<H> {
                         // As if it trapped now: its own timeouts start now.
                         self.st.thread_mut(tid).state = ThreadState::Ready(Next::Continue);
                         let (tid, action) =
-                            self.dispatch(platform, tid, None, parked.sysno, &parked.trap);
+                            self.dispatch(platform, tid, None, parked.sysno, &parked.trap)?;
                         self.complete(platform, tid, parked.sysno, &parked.trap, action, None)?;
                     }
                 }
@@ -965,7 +966,8 @@ impl<H: Host> Kernel<H> {
         tid: Tid,
         parked: Parked,
     ) -> Result<(), KernelError> {
-        let (tid, action) = self.dispatch(platform, tid, Some(parked), parked.sysno, &parked.trap);
+        let (tid, action) =
+            self.dispatch(platform, tid, Some(parked), parked.sysno, &parked.trap)?;
         self.complete(
             platform,
             tid,
@@ -977,7 +979,8 @@ impl<H: Host> Kernel<H> {
     }
 
     /// Runs a syscall handler for `tid`. Returns the thread's tid afterwards
-    /// (`execve` in a non-leader thread gives it the process's pid).
+    /// (`execve` in a non-leader thread gives it the process's pid). Fails
+    /// if the handler lost the task ([`Ctx::lost`]).
     fn dispatch<P: Platform + ?Sized>(
         &mut self,
         platform: &mut P,
@@ -985,10 +988,13 @@ impl<H: Host> Kernel<H> {
         parked: Option<Parked>,
         sysno: Option<Sysno>,
         trap: &SyscallTrap,
-    ) -> (Tid, Action) {
+    ) -> Result<(Tid, Action), KernelError> {
         let mut ctx = self.ctx(platform, tid, parked);
         let action = syscall::dispatch(&mut ctx, sysno, trap);
-        (ctx.tid, action)
+        match ctx.lost.take() {
+            Some(err) => Err(err.into()),
+            None => Ok((ctx.tid, action)),
+        }
     }
 
     /// The nearest deadline of a parked syscall or an interval timer.
@@ -1072,7 +1078,7 @@ impl<H: Host> Kernel<H> {
             Trap::Syscall(trap) => {
                 self.st.thread_mut(tid).state = ThreadState::Ready(Next::Continue);
                 let sysno = platform.arch().sysno(trap.nr);
-                let (tid, action) = self.dispatch(platform, tid, None, sysno, &trap);
+                let (tid, action) = self.dispatch(platform, tid, None, sysno, &trap)?;
                 self.complete(platform, tid, sysno, &trap, action, None)
             }
             Trap::Fault(fault) => {
@@ -1596,6 +1602,79 @@ mod tests {
             assert!(copied.is_empty());
             assert_eq!(copied_r, r);
             assert!(copied_views == views, "{maps_files} {fails}");
+        }
+    }
+
+    /// A task lost while its file is mapped is not a file to copy. The
+    /// sandbox ends with the platform's error, and nothing more is done
+    /// with the task.
+    #[test]
+    fn a_task_lost_while_mapping_a_file_ends_the_sandbox() {
+        let arch = Arch::Aarch64;
+        let at_fdcwd = (-100i64) as u64;
+        let map = [
+            sc(arch, Sysno::Openat, &[at_fdcwd, SCRATCH, 0, 0]),
+            sc(arch, Sysno::Mmap, &[0, 0x1000, 1, 2, 3, 0]),
+            sc(arch, Sysno::ExitGroup, &[0]),
+        ];
+        let host = || {
+            let mut host = host_with_prog(arch);
+            let image = host.image.as_mut().unwrap();
+            image.insert("bin/lib".into(), MockEntry::File(vec![7; 0x1000]));
+            host.hands_out_files = true;
+            host
+        };
+        let check = |err, violation| {
+            let KernelError::Platform(err) = err else {
+                panic!("{err}");
+            };
+            assert!(err.task_lost());
+            assert_eq!(matches!(err, PlatformError::Violation(_)), violation);
+            let why = err.to_string();
+            assert!(why.ends_with(": lost while mapping a file"), "{why}");
+        };
+        type MakeError = fn(String) -> PlatformError;
+        let errors: [(MakeError, bool); 2] = [
+            (PlatformError::Violation, true),
+            (PlatformError::AppGone, false),
+        ];
+        for (error, violation) in errors {
+            // The only process.
+            let host_ = host();
+            let mut plat = MockPlatform::with_scripts(arch, &host_, vec![map.to_vec()]);
+            plat.map_file_loses_task = Some(error);
+            let mut kernel = Kernel::new(host_);
+            kernel
+                .exec(&mut plat, b"/bin/prog", &[b"prog".to_vec()], &[])
+                .unwrap();
+            plat.mem(INIT).poke(SCRATCH, b"/bin/lib\0");
+            plat.mem(INIT).maps_files = true;
+            check(kernel.run(&mut plat).unwrap_err(), violation);
+            assert_eq!(returns(&plat, INIT), [3]);
+
+            // A child with a fatal signal pending. The signal must not end
+            // only the child: the first process would carry on.
+            let init = vec![
+                sc(arch, Sysno::Clone, &[17, 0, 0, 0, 0]),
+                sc(arch, Sysno::Getpid, &[]),
+                sc(arch, Sysno::Kill, &[2, 15]),
+                sc(arch, Sysno::Wait4, &[2, 0, 0, 0]),
+                sc(arch, Sysno::ExitGroup, &[0]),
+            ];
+            let host_ = host();
+            let mut plat = MockPlatform::with_scripts(arch, &host_, vec![init, map.to_vec()]);
+            plat.map_file_loses_task = Some(error);
+            // The signal finds the child on its way into the `mmap`.
+            plat.ignore_interrupts = true;
+            let mut kernel = Kernel::new(host_);
+            kernel
+                .exec(&mut plat, b"/bin/prog", &[b"prog".to_vec()], &[])
+                .unwrap();
+            plat.mem(INIT).poke(SCRATCH, b"/bin/lib\0");
+            plat.mem(INIT).maps_files = true;
+            check(kernel.run(&mut plat).unwrap_err(), violation);
+            assert_eq!(returns(&plat, 2), [3]);
+            assert_eq!(returns(&plat, INIT), [2, 1, 0]);
         }
     }
 

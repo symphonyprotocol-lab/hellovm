@@ -241,18 +241,10 @@ impl ImageDir {
     }
 
     /// [`ImageDir::open_file`], for a file to be mapped into an app process
-    /// with any protection. Refused on a `noexec` mount: the host would
-    /// not let it be mapped, or protected later, executable, which an app
-    /// may do with a copy of it. Asked of each file, because other mounts
-    /// can lie below the image directory.
+    /// with any protection, if it can be ([`check_mappable`]).
     pub fn open_to_map(&mut self, path: &ImagePath) -> io::Result<File> {
         let file = self.open_file(path)?;
-        if fsys::is_noexec(file.as_fd())? {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "on a noexec mount",
-            ));
-        }
+        check_mappable(file.as_fd())?;
         Ok(file)
     }
 
@@ -278,6 +270,26 @@ impl ImageDir {
     }
 }
 
+/// Refuses files that must be copied into app memory, not mapped. Asked of
+/// each file, because other mounts can lie below the image directory.
+///
+/// * On a `noexec` mount, the host would not let the file be mapped, or
+///   protected later, executable, which an app may do with a copy of it.
+/// * On hugetlbfs, the host rounds the length of a mapping up to a whole
+///   huge page (`ksys_mmap_pgoff`). The platform checks the range that it
+///   asks for, so the mapping could replace what lies beyond that, such as
+///   the seccomp platform's stub page.
+fn check_mappable(file: BorrowedFd<'_>) -> io::Result<()> {
+    let refuse = |why| Err(io::Error::new(io::ErrorKind::Unsupported, why));
+    if fsys::is_noexec(file)? {
+        return refuse("on a noexec mount");
+    }
+    if fsys::is_hugetlbfs(file)? {
+        return refuse("on hugetlbfs");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,6 +306,23 @@ mod tests {
         path.split('/')
             .filter(|c| !c.is_empty())
             .fold(ImagePath::root(), |acc, c| acc.join(c.as_bytes()).unwrap())
+    }
+
+    /// Not through [`ImageDir::open_to_map`], because mounting hugetlbfs
+    /// takes privileges.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hugetlbfs_files_are_not_mapped() {
+        check_mappable(
+            File::open(std::env::current_exe().unwrap())
+                .unwrap()
+                .as_fd(),
+        )
+        .unwrap();
+        if let Some(file) = fsys::tests_support::hugetlbfs_file() {
+            let err = check_mappable(file.as_fd()).unwrap_err();
+            assert_eq!(err.to_string(), "on hugetlbfs");
+        }
     }
 
     #[test]

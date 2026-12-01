@@ -122,7 +122,12 @@ a page is written).
   (`SIGURG`), and `mmap` and `close` are injected through the stub. The
   thread runs no app code while the fd is open, every app thread has an
   fd table of its own, the injected calls still take no memory arguments,
-  and a thread whose fd could not be closed is killed. `spawn.rs` has the
+  and a thread whose fd could not be closed is killed. There are two
+  exceptions to "no app code", which an app cannot cause: if the
+  container is paused, or the kernel process dies, between opening the fd
+  and ending the notification, the thread can briefly be back in app
+  code. It still cannot use the fd, because the host runs none of its
+  syscalls. `spawn.rs` has the
   full argument ("Image files mapped at run time") and why the
   alternatives (an injected `recvmsg` on a socket every app process would
   keep, `pidfd_getfd`) were rejected.
@@ -132,10 +137,34 @@ sandbox has not changed, at a page-aligned offset. At run time the app's
 fd must be readable, and the mapping private, or shared through an fd
 that is not open for writing (shared file mappings are private copies
 anyway). The rest is still copied: partial pages and, at `execve`, pages
-two segments share; changed and in-memory files; and files on a `noexec`
-mount, which the host would not let the app make executable. Without
-notifications, or before Linux 5.9 (no `ADDFD`), files mapped at run time
-are copied.
+two segments share; changed and in-memory files; files on a `noexec`
+mount, which the host would not let the app make executable; and files
+on hugetlbfs, for which the host would map more than the platform asked
+for (it rounds the length up to a whole huge page).
+
+Files mapped at run time are also copied without notifications, and on
+hosts where `ADDFD` cannot be relied on. `execve` still maps files there.
+Linux 5.9 to 5.12 (apart from stable releases from 5.10.42 and 5.12.9
+on) have `ADDFD` with a bug: if the `ioctl` is interrupted, the waiting
+thread can return to app code while the kernel process believes that it
+still waits.
+Release numbers say little about distribution kernels, and the fix
+(ddc473916955) cannot be seen from outside. So before it confines itself,
+the kernel process asks the host whether it knows
+`SECCOMP_ADDFD_FLAG_SEND` (Linux 5.14), which was added right after the
+fix. Only a clear yes counts, so a host with the fix but without the flag
+(Linux 5.13, for example) copies too. A short-lived child asks, about a
+notification that does not exist. Nothing is opened or answered, and the
+kernel process itself never uses the flag. `src/probe.rs` has the
+details. As a second safeguard, the kernel process blocks signals during
+the `ioctl`. That is not enough by itself: pausing the container
+interrupts the `ioctl` too. `HELLOVM_LOG=debug` says when files are
+copied for this reason.
+
+If the platform loses the app thread while it maps a file (it ended, or
+the platform killed it for a violation), the file is not copied instead:
+the sandbox ends with that error.
+
 `HELLOVM_SECCOMP_MAP_FILES=0` copies everything. One reason to set it:
 sandboxes that use the same image file share its pages, as containers on
 one host do, which makes cache-timing attacks (Flush+Reload) on shared
@@ -1661,8 +1690,12 @@ and, after the `mmap` of a file, `close` for it; code that takes over the
 kernel process completely can make an app process execute any syscall, or
 fork a child of its own, which has all of its fds, and trace it. That is
 why it does not matter that seccomp cannot check which fd `ADDFD` opens
-in an app process. Against that, the layers the app processes inherit
-(namespaces, Landlock, resource limits) are the fence; seccomp shrinks
+in an app process. It also means that the `ADDFD` entry does not make the
+host's code for that `ioctl` newly reachable: a traced process that holds
+the listener could already be made to call it. The entry only lets the
+kernel process call it directly. Against all this, the layers the app
+processes inherit (namespaces, Landlock, resource limits) are the fence;
+seccomp shrinks
 the host kernel's surface, turns a kernel bug that makes a stray syscall
 into a dead process, and keeps an exploit from simply calling `socket`
 or `open`. Without the mount namespace a pathname Unix socket other than

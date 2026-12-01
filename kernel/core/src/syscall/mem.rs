@@ -3,7 +3,7 @@
 
 use crate::errno::{Errno, SysResult, EINVAL, ENOMEM};
 use crate::host::Host;
-use crate::mm::{Mm, MAP_ANONYMOUS, MAP_PRIVATE, MAP_TYPE};
+use crate::mm::{MapImageError, Mm, MAP_ANONYMOUS, MAP_PRIVATE, MAP_TYPE};
 use crate::platform::{GuestAddr, Platform, TaskMem};
 use crate::vfs::FileType;
 
@@ -55,7 +55,8 @@ impl<H: Host + ?Sized, P: Platform + ?Sized> Ctx<'_, H, P> {
     /// the file are mapped (always privately, so a mapping here behaves
     /// like a copy), the rest is copied. `None`: not such a file, nothing
     /// to map or the platform would not; `sys_mmap` then copies it and
-    /// reports what is wrong with the arguments.
+    /// reports what is wrong with the arguments. If that lost the task,
+    /// the sandbox ends ([`Ctx::lost`]).
     fn mmap_image(
         &mut self,
         addr: GuestAddr,
@@ -101,7 +102,15 @@ impl<H: Host + ?Sized, P: Platform + ?Sized> Ctx<'_, H, P> {
         };
         let (mm, mut space) = self.mm_and_space()?;
         let source = (&host_file, offset, whole);
-        mm.mmap_image(&mut space, addr, len, prot, flags, source, &tail)
+        match mm.mmap_image(&mut space, addr, len, prot, flags, source, &tail) {
+            Ok(mapped) => Ok(mapped),
+            Err(MapImageError::Errno(errno)) => Err(errno),
+            Err(MapImageError::Lost(err)) => {
+                self.lost = Some(err);
+                // Never seen by the app.
+                Err(Errno(ENOMEM))
+            }
+        }
     }
 
     pub fn sys_munmap(&mut self, addr: GuestAddr, len: u64) -> SysResult<u64> {

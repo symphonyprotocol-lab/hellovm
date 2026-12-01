@@ -145,15 +145,19 @@
 //!   table of its own, also those that share an address space. The fd is
 //!   in the table of one task only, and between steps 2 and 4 that task
 //!   only waits, is stopped, or executes the stub's instruction for K
-//!   (unless it is frozen, see below). It cannot be forked meanwhile: K
-//!   makes one injection at a time. Other tasks run on, but cannot reach
-//!   that table, the registers of the injected calls, or the mapping
-//!   before it exists.
+//!   (unless it is frozen or K dies, see below). It cannot be forked
+//!   meanwhile: K makes one injection at a time. Other tasks run on, but
+//!   cannot reach that table, the registers of the injected calls, or the
+//!   mapping before it exists.
 //! * The host has the task itself open the fd, while it waits. If a signal
-//!   ends the wait first, the `ioctl` fails and nothing is open; if a
-//!   signal interrupts the `ioctl`, the host withdraws the request or
-//!   returns its result. So its result is exact. A signal after it only
-//!   ends the notification early; steps 3 and 4 work from that stop.
+//!   ends the wait first, the `ioctl` fails and nothing is open. If the
+//!   `ioctl` is interrupted, the host withdraws the request or returns its
+//!   result. So its result is exact, but only on hosts with the fix that
+//!   [`crate::probe`] looks for. Without it, an interrupted `ioctl` can
+//!   send the task back to app code, with the fd open if the `ioctl` was
+//!   restarted, while K believes that the task still waits. K does not use
+//!   `ADDFD` there. A signal after the `ioctl` only ends the notification
+//!   early; steps 3 and 4 work from that stop.
 //! * Freezing the task (a paused container) between steps 2 and 3 also
 //!   ends its wait, but without a ptrace stop, so here the second rule
 //!   does not hold: once thawed, the task is back in app code with the fd
@@ -162,16 +166,34 @@
 //!   another thread changed the code meanwhile, every syscall of the task
 //!   waits for K or stops for it, and K lets none of them run. Step 3
 //!   kills the task if it does not find it at that `mmap`.
-//! * Should K die in between, `PTRACE_O_EXITKILL` kills the task. Until it
-//!   does, the filter has neither a listener nor a tracer and fails every
-//!   syscall with `ENOSYS`, so the fd cannot be used.
+//! * Should K die in between, `PTRACE_O_EXITKILL` kills the task, but not
+//!   necessarily first. An exiting thread lets go of its fds before it
+//!   kills its tracees (`do_exit`: `exit_files` and `exit_task_work` come
+//!   before `exit_notify`). If the tracing thread is the last of K's
+//!   threads to let go of them, the listener is closed while the task is
+//!   still alive. That ends a pending notification with `ENOSYS`. So if K
+//!   dies between steps 2 and 3, the second rule does not hold here
+//!   either: the task can briefly run app code with the fd open. The fd
+//!   cannot be used, because that takes a syscall, and none runs:
+//!   - One that the filter notifies fails with `ENOSYS`, as there is no
+//!     listener.
+//!   - One that it traces stops for K, which is still attached as it
+//!     exits. Only the `SIGKILL` ends that stop, and the host then skips
+//!     the call. K detaches only after it has sent the `SIGKILL`. Without
+//!     a tracer, the call fails with `ENOSYS`.
+//!
+//!   From step 3 on, the task does not get back to app code. It is
+//!   stopped, or it is making K's call through the stub, with the trap
+//!   after it.
 //! * The app chooses which image file, offset, length and protection. K
 //!   passes only a file that the core found behind the app's fd and opened
 //!   read-only from the image, which the app may read and copy into
 //!   executable memory anyway. The mapping is always `MAP_PRIVATE`, of
 //!   whole pages inside the file, in a range that is checked like any
-//!   other. Files on a `noexec` mount are left out: the host would refuse
-//!   protections that a copy allows.
+//!   other. Two kinds of file are left out. On a `noexec` mount, the host
+//!   would refuse protections that a copy allows. On hugetlbfs, it would
+//!   round the length up to a whole huge page, past the checked range:
+//!   the mapping could replace the stub.
 //!
 //! What this costs:
 //!
@@ -179,8 +201,10 @@
 //!   but not which fd it names. That gives code that took over K nothing
 //!   new: it can already fork a child that inherits every fd of K and
 //!   trace it, and make any app process execute any syscall (README,
-//!   "Hardening"). The host kernel's code for that `ioctl` becomes
-//!   reachable for it, though not for app code.
+//!   "Hardening"). So it could already reach the host kernel's code for
+//!   this very `ioctl`, by making it in a traced process that holds the
+//!   listener. The entry only lets K make the call itself. App code
+//!   cannot make it.
 //! * Sandboxes that use the same image file share its page cache pages, as
 //!   containers do, where copies shared nothing. Timing attacks on shared
 //!   cache lines (Flush+Reload) between them become possible, for example
@@ -188,10 +212,11 @@
 //!   already allowed this for executables.) `HELLOVM_SECCOMP_MAP_FILES=0`
 //!   copies everything instead.
 //!
-//! Without notifications (an older host, `HELLOVM_SECCOMP_NOTIF=0`), with
-//! a host that has no `ADDFD` (before Linux 5.9), or for an `mmap` made at
-//! the stub's instruction, the task is not waiting for a notification and
-//! K copies the file.
+//! Without notifications (an older host, `HELLOVM_SECCOMP_NOTIF=0`), on a
+//! host whose `ADDFD` cannot be relied on (in general before Linux 5.14,
+//! see [`crate::probe`]), or for an `mmap` made at the stub's instruction,
+//! the task is not waiting for a notification and K copies the file. On
+//! such a host, `execve` still maps files: it does not use `ADDFD`.
 //!
 //! # Bootstrap
 //!
@@ -245,8 +270,9 @@
 //!   interpreter at `execve` (`Platform::release_files`). Or K put it
 //!   there for one `mmap` of an image file at run time, and it is closed
 //!   right after (see above). Image files are opened read-only by K from
-//!   the image, never by the app, and not from a `noexec` mount, whose
-//!   mappings the host would not let be executable: those are copied.
+//!   the image, never by the app. Those on a `noexec` mount (the host
+//!   would not let the mappings be executable) or on hugetlbfs (it would
+//!   map more than K asked for) are copied.
 //!   Mapping the others instead of copying their contents into anonymous
 //!   memory lets every process share the host's page cache for them, as on
 //!   Linux. No app code ever runs with an fd in its host fd table.

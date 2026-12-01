@@ -61,7 +61,9 @@
 //! it in the waiting task (`Listener::add_fd`), converts the task, injects
 //! `mmap` and `close`, and kills the task if the `close` did not work.
 //! `spawn` has the argument why this is safe ("Image files mapped at run
-//! time").
+//! time"). On a host whose `ADDFD` cannot be relied on (`probe`), the
+//! `mmap` of a file is a traced call instead, and the core copies the
+//! file.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -188,8 +190,9 @@ pub struct SeccompPlatform {
     notify: bool,
     /// Whether image files are mapped at all (or copied).
     map_files: bool,
-    /// Whether the host can open a file in a notified task (Linux 5.9),
-    /// as far as we know.
+    /// Whether the host can be relied on to open a file in a notified
+    /// task ([`crate::probe`]). Without it, the `mmap` of a file stays a
+    /// traced call, and only `execve` maps files.
     add_fd: bool,
     /// The listeners of the live tasks' filters, by fd.
     listeners: HashMap<RawFd, Rc<Listener>>,
@@ -254,7 +257,7 @@ impl SeccompPlatform {
             snapshots: None,
             notify: std::env::var_os("HELLOVM_SECCOMP_NOTIF").is_none_or(|v| v != "0"),
             map_files: std::env::var_os("HELLOVM_SECCOMP_MAP_FILES").is_none_or(|v| v != "0"),
-            add_fd: true,
+            add_fd: profile.add_fd(),
             listeners: HashMap::new(),
             ready: Vec::new(),
             fast: 0,
@@ -831,6 +834,11 @@ impl SeccompPlatform {
     /// returns its number there. The caller must [`Self::take_back`] it
     /// before the task resumes. After an error the task does not have it.
     fn hand_over(&mut self, key: TaskKey, file: &File) -> Result<RawFd, PlatformError> {
+        if !self.add_fd {
+            return Err(PlatformError::Unsupported(
+                "opening files in a running task on this host",
+            ));
+        }
         let task = self.task(key)?;
         let (&State::Notified { id, .. }, Some(listener)) = (&task.state, &task.listener) else {
             return Err(PlatformError::Unsupported("a file not handed to the task"));
@@ -843,13 +851,7 @@ impl SeccompPlatform {
                 Ok(0)
             }
             Ok(fd) => Err(self.violation(key, format!("an app process had fds open ({fd})"))),
-            Err(err) => {
-                if err.raw_os_error() == Some(libc::EINVAL) {
-                    log::debug!("the host cannot open files in app processes (Linux 5.9 can)");
-                    self.add_fd = false;
-                }
-                Err(err.into())
-            }
+            Err(err) => Err(err.into()),
         }
     }
 
@@ -1911,17 +1913,19 @@ mod tests {
     }
 
     /// Where a file cannot be handed over (no notifications, files not to
-    /// be mapped, an `mmap` made at the stub's instruction), the platform
-    /// says so and the `mmap` stops for the tracer, as before.
+    /// be mapped, a host whose `ADDFD` cannot be relied on, an `mmap` made
+    /// at the stub's instruction), the platform says so and the `mmap`
+    /// stops for the tracer, as before.
     #[test]
     fn files_are_not_handed_over_to_a_traced_call() {
         let page = sys::page_size();
         let (file, _) = image_file("traced-map", 1);
-        for case in ["no notifications", "off", "at the stub"] {
+        for case in ["no notifications", "off", "unreliable", "at the stub"] {
             let mut p = SeccompPlatform::new().unwrap();
             match case {
                 "no notifications" => p.set_fast_path(false),
                 "off" => p.map_files = false,
+                "unreliable" => p.add_fd = false,
                 _ => {}
             }
             let t = p.spawn().unwrap();
@@ -1944,6 +1948,111 @@ mod tests {
                 .unwrap();
             assert_eq!(host_fds(&p, t), 0, "{case}");
         }
+    }
+
+    /// On a host whose `ADDFD` cannot be relied on, files are still mapped
+    /// at `execve`, which does not use it. Nothing is opened in a running
+    /// task, even one that waits for a notification, whatever the core
+    /// asks for.
+    #[test]
+    fn without_a_reliable_add_fd_only_execve_maps_files() {
+        let page = sys::page_size();
+        let (file, contents) = image_file("execve-only", 1);
+        let (other, _) = image_file("execve-only-other", 1);
+        let mut p = SeccompPlatform::new().unwrap();
+        p.add_fd = false;
+        assert!(p.maps_files(None));
+        let t = p.spawn_with_files(&[&file]).unwrap();
+        let addr = 0x3000_0000;
+        p.map_file(t, addr, page, Prot::READ, &file, 0).unwrap();
+        p.release_files(t).unwrap();
+        let mut buf = vec![0; page as usize];
+        p.read(t, addr, &mut buf).unwrap();
+        assert_eq!(buf, contents);
+
+        start_syscall(&mut p, t);
+        expect_syscall(&mut p, t);
+        assert!(p.is_notified(t) && !p.maps_files(Some(t)));
+        assert!(matches!(
+            p.map_file(t, addr, page, Prot::READ, &other, 0),
+            Err(PlatformError::Unsupported(_))
+        ));
+        assert!(p.is_notified(t), "refused before anything was done");
+        assert_eq!((p.handed_over_files(), host_fds(&p, t)), (0, 0));
+    }
+
+    /// The platform uses what the probe found, and the probe's question
+    /// opens nothing and answers nothing, even on a listener that has a
+    /// notification (the probe's own never has one).
+    #[test]
+    fn the_probe_changes_nothing() {
+        let mut p = SeccompPlatform::new().unwrap();
+        assert_eq!(p.add_fd, profile::host_profile().unwrap().add_fd());
+        let t = p.spawn().unwrap();
+        let spin = start_mmap(&mut p, t, 0x2000_0000, MAP_PRIVATE);
+        let listener = p.tasks[&t].listener.clone().unwrap();
+        assert_ne!(notification_id(&p, t), 0, "the probe's id");
+        assert_eq!(crate::probe::knows_send_flag(listener.raw_fd()), p.add_fd);
+        assert!(p.is_notified(t));
+        assert_eq!(host_fds(&p, t), 0);
+        // Still unanswered: this answer is the one that counts.
+        p.resume(t, Resume::Return(7)).unwrap();
+        let context = stop_spinning(&mut p, t);
+        assert_eq!((ret_of(&context), context.pc()), (7, spin));
+    }
+
+    /// A line of `/proc/self/task/<tid>/status` that holds a signal set.
+    fn signal_set(tid: libc::pid_t, name: &str) -> u64 {
+        let status = std::fs::read_to_string(format!("/proc/self/task/{tid}/status")).unwrap();
+        let line = status.lines().find_map(|l| l.strip_prefix(name)).unwrap();
+        u64::from_str_radix(line.trim_start_matches(':').trim(), 16).unwrap()
+    }
+
+    /// Every signal is blocked while the host waits for the task to open
+    /// the fd, and the mask is as before afterwards, whether that worked
+    /// or not.
+    #[test]
+    fn signals_are_blocked_only_while_an_fd_is_opened() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (file, _) = image_file("masked", 1);
+        let mut p = SeccompPlatform::new().unwrap();
+        let t = p.spawn().unwrap();
+        start_mmap(&mut p, t, 0x2000_0000, MAP_PRIVATE);
+        let listener = p.tasks[&t].listener.clone().unwrap();
+        let id = notification_id(&p, t);
+        // SAFETY: plain syscall.
+        let tid = unsafe { libc::gettid() };
+        let before = signal_set(tid, "SigBlk");
+        let bit = |sig: libc::c_int| 1u64 << (sig - 1);
+        assert_eq!(before & bit(libc::SIGCHLD), 0);
+        assert_ne!(before & bit(libc::SIGURG), 0, "the event loop blocks it");
+        let all = !(bit(libc::SIGKILL) | bit(libc::SIGSTOP));
+
+        // For a notification that does not exist.
+        assert!(listener.add_fd(id ^ 1, file.as_fd()).is_err());
+        assert_eq!(signal_set(tid, "SigBlk"), before, "after a failure");
+        assert_eq!(listener.add_fd(id, file.as_fd()).unwrap(), 0);
+        assert_eq!(signal_set(tid, "SigBlk"), before, "after a success");
+
+        // Another thread watches the mask while the task opens more fds
+        // (or, once it has too many, refuses to).
+        let (done, seen) = (AtomicBool::new(false), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    if signal_set(tid, "SigBlk") == all {
+                        seen.store(true, Ordering::SeqCst);
+                    }
+                }
+            });
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < deadline && !seen.load(Ordering::SeqCst) {
+                let _ = listener.add_fd(id, file.as_fd());
+            }
+            done.store(true, Ordering::SeqCst);
+        });
+        assert!(seen.load(Ordering::SeqCst), "never saw the signals blocked");
+        assert_eq!(signal_set(tid, "SigBlk"), before);
     }
 
     #[test]

@@ -145,6 +145,20 @@ pub enum PlatformError {
     Host(std::io::Error),
 }
 
+impl PlatformError {
+    /// Whether the task is gone (it ended or the platform killed it). The
+    /// core must not go on as if only the operation had failed.
+    pub fn task_lost(&self) -> bool {
+        match self {
+            PlatformError::AppGone(_) | PlatformError::Violation(_) => true,
+            PlatformError::Unsupported(_)
+            | PlatformError::BadAddress { .. }
+            | PlatformError::NoResources(_)
+            | PlatformError::Host(_) => false,
+        }
+    }
+}
+
 impl fmt::Display for PlatformError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
