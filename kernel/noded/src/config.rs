@@ -10,6 +10,8 @@
 //!   "egress": "/run/hellovm/egress.sock",
 //!   "max_sandboxes": 64,
 //!   "max_memory_mb": 16384,
+//!   "max_tenant_templates": 32,
+//!   "template_idle_timeout": 600,
 //!   "templates": [
 //!     {"name": "python", "root": "/", "python": "/usr/bin/python3",
 //!      "preload": ["json", "decimal"], "memory_limit_mb": 1024,
@@ -44,11 +46,21 @@ pub struct Config {
     pub egress: Option<PathBuf>,
     #[serde(default = "default_max_sandboxes")]
     pub max_sandboxes: usize,
-    /// The private memory all sandboxes may hold together: no sandbox is
-    /// created while what they hold is at or over it. None: the host's
-    /// memory (`MemTotal`).
+    /// The private memory all sandboxes and template processes (their
+    /// snapshots included) may hold together: no sandbox is created while
+    /// what they hold is at or over it. None: the host's memory
+    /// (`MemTotal`).
     #[serde(default)]
     pub max_memory_mb: Option<u64>,
+    /// The most template processes that belong to tenants (see `pool`).
+    /// Besides them, each template has one that belongs to nobody, or the
+    /// only one.
+    #[serde(default = "default_max_tenant_templates")]
+    pub max_tenant_templates: usize,
+    /// How many seconds a tenant's template process may be without
+    /// sandboxes before it ends.
+    #[serde(default = "default_template_idle_timeout")]
+    pub template_idle_timeout: u64,
     /// Refuse new sandboxes from the start, as after `POST /v1/node/drain`
     /// (undone by `{"draining": false}`), so that a drained node that is
     /// restarted stays drained.
@@ -75,6 +87,14 @@ pub struct EgressStats {
 
 fn default_max_sandboxes() -> usize {
     64
+}
+
+fn default_max_tenant_templates() -> usize {
+    32
+}
+
+fn default_template_idle_timeout() -> u64 {
+    600
 }
 
 /// How strictly a template's kernel process is hardened (`hellovm
@@ -114,11 +134,17 @@ pub struct TemplateConfig {
     /// removed.
     #[serde(default = "default_max_processes")]
     pub max_processes: usize,
-    /// The one tenant this template serves. A shared template (none) runs
-    /// with `--sandbox require`, which needs Landlock to fence its clones
-    /// from each other.
+    /// The one tenant this template is for. Without one, every tenant may
+    /// use it, each with a process of its own (see `pool`), and it runs
+    /// with `--sandbox require`, which needs Landlock.
     #[serde(default)]
     pub tenant: Option<String>,
+    /// For a template without a `tenant`: one process serves all tenants.
+    /// Landlock fences its clones from each other, but they share the
+    /// pages of its snapshot, so one tenant can time another's accesses to
+    /// them (Flush+Reload). Only for tenants that trust each other.
+    #[serde(default)]
+    pub share_between_tenants: bool,
     /// For a template of one tenant: `best-effort` allows a host without
     /// Landlock.
     #[serde(default)]
@@ -164,6 +190,11 @@ fn valid_module(name: &str) -> bool {
 }
 
 impl TemplateConfig {
+    /// Whether each tenant has a process of this template of its own.
+    pub fn per_tenant(&self) -> bool {
+        self.tenant.is_none() && !self.share_between_tenants
+    }
+
     pub fn sandbox_mode(&self) -> SandboxMode {
         match (&self.tenant, self.sandbox) {
             (Some(_), Some(mode)) => mode,
@@ -191,6 +222,12 @@ impl Config {
         }
         if self.max_memory_mb.is_some_and(|mb| mb == 0 || mb > 1 << 30) {
             return Err("max_memory_mb must be 1 to 2^30".into());
+        }
+        if self.max_tenant_templates == 0 || self.max_tenant_templates > 4096 {
+            return Err("max_tenant_templates must be 1 to 4096".into());
+        }
+        if self.template_idle_timeout == 0 || self.template_idle_timeout > 30 * 86400 {
+            return Err("template_idle_timeout must be 1 to 2592000 seconds".into());
         }
         if self.templates.is_empty() {
             return Err("no templates".into());
@@ -222,9 +259,15 @@ impl Config {
                         t.name
                     ));
                 }
+                if t.share_between_tenants {
+                    return Err(format!(
+                        "template {}: it has a tenant, so share_between_tenants makes no sense",
+                        t.name
+                    ));
+                }
             } else if t.sandbox.is_some_and(|m| m != SandboxMode::Require) {
                 return Err(format!(
-                    "template {}: a shared template (no tenant) must run with --sandbox require",
+                    "template {}: a template without a tenant must run with --sandbox require",
                     t.name
                 ));
             }
@@ -311,6 +354,8 @@ mod tests {
             r#"{"name":"p","root":"/","python":"python3"}"#,
             r#"{"name":"p","root":"/","bogus":1}"#,
             r#"{"name":"p","root":"/"},{"name":"p","root":"/"}"#,
+            r#"{"name":"p","root":"/","tenant":"acme","share_between_tenants":true}"#,
+            r#"{"name":"p","root":"/","share_between_tenants":true,"sandbox":"best-effort"}"#,
         ] {
             assert!(with(bad).is_err(), "{bad}");
         }
@@ -330,5 +375,28 @@ mod tests {
         let one =
             with(r#"{"name":"p","root":"/","tenant":"acme","sandbox":"best-effort"}"#).unwrap();
         assert_eq!(one.templates[0].sandbox_mode(), SandboxMode::BestEffort);
+
+        // Tenants share no template process unless the configuration says so.
+        assert!(ok.templates[0].per_tenant());
+        assert!(!one.templates[0].per_tenant());
+        let shared = with(r#"{"name":"p","root":"/","share_between_tenants":true}"#).unwrap();
+        assert!(!shared.templates[0].per_tenant());
+        assert_eq!(shared.templates[0].sandbox_mode(), SandboxMode::Require);
+        assert_eq!(
+            (ok.max_tenant_templates, ok.template_idle_timeout),
+            (32, 600)
+        );
+        let with_field = |field: &str| {
+            let base = BASE.replace("TEMPLATES", r#"{"name":"p","root":"/"}"#);
+            Config::parse(&base.replace("\"templates\"", &format!("{field},\"templates\"")))
+        };
+        for bad in [
+            "\"max_tenant_templates\":0",
+            "\"max_tenant_templates\":4097",
+            "\"template_idle_timeout\":0",
+            "\"template_idle_timeout\":2592001",
+        ] {
+            assert!(with_field(bad).is_err(), "{bad}");
+        }
     }
 }

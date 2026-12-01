@@ -36,7 +36,7 @@ use serde_json::{json, Map, Value};
 use crate::agent::{self, AgentError, Frame, FrameParser, Writer, FRAME_DEADLINE, OUTPUT_CHUNK};
 use crate::config::{valid_name, Config};
 use crate::output::{Capture, Stream, StreamLog};
-use crate::template::Template;
+use crate::pool::{Lease, NoTemplate, Pool};
 
 /// How long a new clone may take to run and to greet, and an exec to
 /// start.
@@ -304,6 +304,8 @@ pub struct Sandbox {
     /// pid, what the egress proxy counts its flows by.
     kernel_start: Option<u64>,
     counters: Mutex<Counters>,
+    /// Keeps its template process running.
+    _lease: Lease,
 }
 
 /// A sandbox's ingress: its token and its exposed ports (whether each is
@@ -639,7 +641,7 @@ struct Tombstone {
 
 pub struct Node {
     pub config: Config,
-    pub templates: Vec<Arc<Template>>,
+    pool: Arc<Pool>,
     sandboxes: Mutex<HashMap<SandboxId, Arc<Sandbox>>>,
     /// The ids being created, counted against `max_sandboxes` and taken
     /// like those of the sandboxes that exist.
@@ -652,7 +654,8 @@ pub struct Node {
     ended: Mutex<VecDeque<Tombstone>>,
     /// Refusing new sandboxes (kept in this process only).
     draining: AtomicBool,
-    /// What all sandboxes may hold together, in bytes.
+    /// What all sandboxes and template processes may hold together, in
+    /// bytes.
     memory_limit: u64,
     /// Chosen at random when this process started: tells the API that
     /// `seq` numbering started again.
@@ -674,7 +677,7 @@ impl Drop for Creating<'_> {
 }
 
 impl Node {
-    pub fn new(config: Config, templates: Vec<Arc<Template>>) -> Node {
+    pub fn new(config: Config, pool: Arc<Pool>) -> Node {
         Node {
             sandboxes: Mutex::new(HashMap::new()),
             creating: Mutex::new(HashSet::new()),
@@ -692,18 +695,18 @@ impl Node {
             egress_stats: config.egress_stats().ok().flatten(),
             ticks_per_second: crate::memory::ticks_per_second(),
             config,
-            templates,
+            pool,
         }
     }
 
     pub fn status(&self) -> NodeStatus {
         let (sandboxes, memory_bytes) = {
             let sandboxes = lock(&self.sandboxes);
-            (sandboxes.len(), Self::memory_in_use(&sandboxes))
+            (sandboxes.len(), self.memory_in_use(&sandboxes))
         };
         NodeStatus {
             node: self.config.node.clone(),
-            templates: self.templates.iter().map(|t| t.status()).collect(),
+            templates: self.pool.status(),
             sandboxes,
             creating: lock(&self.creating).len(),
             max_sandboxes: self.config.max_sandboxes,
@@ -716,11 +719,23 @@ impl Node {
         }
     }
 
-    fn memory_in_use(sandboxes: &HashMap<SandboxId, Arc<Sandbox>>) -> u64 {
+    /// What all sandboxes and template processes hold, as last measured.
+    fn memory_in_use(&self, sandboxes: &HashMap<SandboxId, Arc<Sandbox>>) -> u64 {
         sandboxes
             .values()
             .map(|s| s.memory.load(Ordering::Relaxed))
-            .fold(0u64, u64::saturating_add)
+            .fold(self.pool.memory(), u64::saturating_add)
+    }
+
+    /// Whether there is memory for another sandbox, if need be after
+    /// stopping tenants' templates that have no sandboxes.
+    fn has_memory(&self, sandboxes: &HashMap<SandboxId, Arc<Sandbox>>) -> bool {
+        while self.memory_in_use(sandboxes) >= self.memory_limit {
+            if self.pool.evict().is_none() {
+                return false;
+            }
+        }
+        true
     }
 
     /// Stops or resumes taking new sandboxes; those running are not
@@ -889,25 +904,21 @@ impl Node {
                 ));
             }
         }
-        let template = self
-            .templates
-            .iter()
-            .find(|t| t.config.name == request.template)
-            .ok_or_else(|| ApiError::new(404, "template_not_found", "no such template"))?;
-        if template
-            .config
-            .tenant
-            .as_ref()
-            .is_some_and(|t| *t != request.tenant)
-        {
-            return Err(ApiError::new(404, "template_not_found", "no such template"));
-        }
-        if !template.is_ready() {
-            return Err(ApiError::new(
+        let no_template = |why| match why {
+            NoTemplate::NotFound => ApiError::new(404, "template_not_found", "no such template"),
+            NoTemplate::NotReady => ApiError::new(
                 503,
                 "template_not_ready",
                 "the template is starting; try again shortly",
-            ));
+            ),
+            NoTemplate::Full => ApiError::new(503, "node_full", "this node is full"),
+        };
+        if self
+            .pool
+            .config(&request.template, &request.tenant)
+            .is_none()
+        {
+            return Err(no_template(NoTemplate::NotFound));
         }
         let _creating = {
             let sandboxes = lock(&self.sandboxes);
@@ -927,13 +938,19 @@ impl Node {
                 ));
             }
             if sandboxes.len() + creating.len() >= self.config.max_sandboxes
-                || Self::memory_in_use(&sandboxes) >= self.memory_limit
+                || !self.has_memory(&sandboxes)
             {
                 return Err(ApiError::new(503, "node_full", "this node is full"));
             }
             creating.insert(id);
             Creating(&self.creating, id)
         };
+        // Kept as long as the sandbox: the template must not end before.
+        let lease = self
+            .pool
+            .acquire(&request.template, &request.tenant)
+            .map_err(no_template)?;
+        let template = lease.template();
         let internal = |what: &str, err: &dyn std::fmt::Display| {
             log::warn!("sandbox {id}: {what}: {err}");
             ApiError::new(503, "clone_failed", format!("{what}: {err}"))
@@ -1007,6 +1024,7 @@ impl Node {
             }),
             kernel_start: crate::memory::stat_of(run.pid).map(|s| s.start),
             counters: Mutex::new(Counters::default()),
+            _lease: lease,
         });
         let info = sandbox.info(&self.config.node);
         {
@@ -1275,6 +1293,7 @@ impl Node {
                     self.remove(s.id, "it was idle too long");
                 }
             }
+            self.pool.stop_idle();
         }
     }
 
@@ -1285,6 +1304,7 @@ impl Node {
     pub fn watch_usage(&self) {
         loop {
             std::thread::sleep(Duration::from_secs(1));
+            self.pool.measure();
             self.measure();
             self.egress();
             self.finalize();

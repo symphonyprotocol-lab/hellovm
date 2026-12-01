@@ -42,7 +42,8 @@ pub fn skip_or_fail(reason: &str) {
     eprintln!("SKIPPING {reason}");
 }
 
-/// Whether the host kernel offers Landlock (what a shared template needs).
+/// Whether the host kernel offers Landlock (what a template without a
+/// tenant needs).
 pub fn landlock() -> bool {
     // SAFETY: landlock_create_ruleset(NULL, 0, VERSION) only reports the ABI.
     let abi = unsafe {
@@ -191,6 +192,8 @@ pub struct PlaneOptions {
     pub api_extra: Value,
     /// Fields added to each node's configuration, by index.
     pub node_extra: Vec<Value>,
+    /// Fields added to the template every tenant may use (with Landlock).
+    pub template_extra: Value,
     /// Fields added to the tenants' configurations.
     pub acme_extra: Value,
     pub beta_extra: Value,
@@ -208,6 +211,7 @@ impl Default for PlaneOptions {
             extra_nodes: Vec::new(),
             api_extra: json!({}),
             node_extra: Vec::new(),
+            template_extra: json!({}),
             acme_extra: json!({}),
             beta_extra: json!({}),
         }
@@ -274,8 +278,9 @@ pub struct Plane {
     pub api: Option<Service>,
     pub audit: MemorySink,
     _proxy: ProxyHandle,
-    /// Whether one template serves both tenants (Landlock fences its
-    /// clones), or each tenant has its own.
+    /// Whether both tenants use the same configured template (each with a
+    /// process of its own, unless `share_between_tenants` is set), which
+    /// needs Landlock, or each is configured one of its own.
     pub shared: bool,
     pub options: PlaneOptions,
     /// The admin API's port (fixed, so a restarted API keeps it).
@@ -345,8 +350,8 @@ impl Plane {
         let shared = landlock();
         if !shared {
             eprintln!(
-                "note: no Landlock on this host: each tenant gets a template of its own \
-                 (a shared template needs Landlock to fence its clones)"
+                "note: no Landlock on this host: each tenant is configured a template of \
+                 its own (one for every tenant needs Landlock)"
             );
         }
         let nodes = (0..options.nodes.max(1))
@@ -408,7 +413,13 @@ impl Plane {
             t
         };
         let mut templates = if self.shared {
-            vec![template("python", None)]
+            let mut python = template("python", None);
+            if let Value::Object(extra) = &self.options.template_extra {
+                for (k, v) in extra {
+                    python[k] = v.clone();
+                }
+            }
+            vec![python]
         } else {
             vec![
                 template("python", Some("acme")),

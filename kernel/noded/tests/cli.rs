@@ -21,7 +21,7 @@ fn bad_command_lines_and_configs_are_refused() {
     let dir = std::env::temp_dir().join(format!("noded-cli-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let config = dir.join("noded.json");
-    // A shared template may not drop the Landlock requirement.
+    // A template for every tenant may not drop the Landlock requirement.
     std::fs::write(
         &config,
         r#"{"node":"n","listen":"127.0.0.1:0","token":"0123456789abcdef0123456789",

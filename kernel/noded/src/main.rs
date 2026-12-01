@@ -39,8 +39,9 @@ fn run(config_path: &str) -> Result<(), String> {
 
     use hellovm_noded::config::Config;
     use hellovm_noded::node::Node;
+    use hellovm_noded::pool::Pool;
     use hellovm_noded::server::NodeApi;
-    use hellovm_noded::template::{self, Template, SHUTDOWN};
+    use hellovm_noded::template::{self, SHUTDOWN};
 
     static STOP: AtomicBool = AtomicBool::new(false);
     extern "C" fn on_signal(_: libc::c_int) {
@@ -69,12 +70,12 @@ fn run(config_path: &str) -> Result<(), String> {
         ));
     }
     // Per sandbox: its control connection twice, the agent's two pipes,
-    // its log pipe and its ingress channel. Per template: its process's two
+    // its log pipe and its ingress channel. Per template process: its two
     // output pipes and the socket of a ping. Then the API's connections
     // and noded's own files.
     let limits = hellovm_control::http::Limits::default();
     let fds = config.max_sandboxes as u64 * 6
-        + config.templates.len() as u64 * 4
+        + Pool::max_processes(&config) as u64 * 4
         + limits.max_connections as u64
         + 64;
     hellovm_control::ensure_fd_limit(fds)?;
@@ -109,19 +110,10 @@ fn run(config_path: &str) -> Result<(), String> {
         .map_err(|e| format!("listen {}: {e}", config.listen))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
 
-    let templates: Vec<Arc<Template>> = config
-        .templates
-        .iter()
-        .map(|t| Arc::new(Template::new(t.clone(), &sockets)))
-        .collect();
-    for t in &templates {
-        let (t, hellovm, egress) = (Arc::clone(t), config.hellovm.clone(), egress.clone());
-        std::thread::Builder::new()
-            .name(format!("template-{}", t.config.name))
-            .spawn(move || template::supervise(t, hellovm, egress))
-            .map_err(|e| e.to_string())?;
-    }
-    let node = Arc::new(Node::new(config, templates.clone()));
+    let pool = Arc::new(Pool::new(&config, &sockets));
+    pool.start(&config.hellovm, egress.as_deref())
+        .map_err(|e| e.to_string())?;
+    let node = Arc::new(Node::new(config, Arc::clone(&pool)));
     {
         let node = Arc::clone(&node);
         std::thread::Builder::new()
@@ -169,12 +161,8 @@ fn run(config_path: &str) -> Result<(), String> {
     log::info!("shutting down: removing every sandbox and template");
     SHUTDOWN.store(true, Ordering::SeqCst);
     node.remove_all("the node shut down");
-    for t in &templates {
-        t.kill();
-    }
+    pool.stop_all();
     std::thread::sleep(Duration::from_millis(200));
-    for t in &templates {
-        let _ = std::fs::remove_file(&t.socket);
-    }
+    pool.remove_sockets();
     Ok(())
 }
