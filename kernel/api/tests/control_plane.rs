@@ -1257,7 +1257,15 @@ fn streamed_execs_and_cancel() {
         .map(|_| {
             let addr = plane.api_addr();
             let target = format!("/v1/sandboxes/{quiet}/execs/{exec}?cursor=0&wait=20");
-            std::thread::spawn(move || common::api_call(&addr, ACME, "GET", &target, b"").unwrap())
+            // A poll below that comes first may have the last place, if
+            // only for a moment.
+            std::thread::spawn(move || loop {
+                let r = common::api_call(&addr, ACME, "GET", &target, b"").unwrap();
+                if r.status != 429 {
+                    return r;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            })
         })
         .collect();
     eventually(Duration::from_secs(10), "a fifth poll is taken", || {

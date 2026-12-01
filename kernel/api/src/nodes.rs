@@ -167,11 +167,24 @@ pub fn state_name(reach: Reach, draining: bool) -> &'static str {
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Template {
     pub name: String,
+    /// Its spare, or its only process, is ready: for every tenant that may
+    /// use it (see [`Template::ready_for`]).
     pub ready: bool,
-    /// The one tenant it serves, if not shared.
+    /// The one tenant it is for, if it is configured for one.
     pub tenant: Option<String>,
     /// The memory limit of each of its sandboxes, in bytes.
     pub memory_limit_bytes: Option<u64>,
+    /// The tenants that have a process of it of their own.
+    pub tenants: Vec<String>,
+}
+
+impl Template {
+    /// Whether a sandbox of it can be made for `tenant` (one that may use
+    /// it) now. A tenant with a process of its own needs no spare, and
+    /// there is none for a moment after a tenant took it.
+    fn ready_for(&self, tenant: &str) -> bool {
+        self.ready || self.tenants.iter().any(|t| t == tenant)
+    }
 }
 
 /// A node's report, checked.
@@ -198,6 +211,10 @@ pub const MAX_SANDBOX_MEMORY: u64 = 1 << 50;
 pub const MAX_TEMPLATES: usize = 256;
 /// Most sandboxes a node may have (`noded`'s own bound).
 pub const MAX_NODE_SANDBOXES: usize = 4096;
+
+/// Most tenants that can have a process of their own of one template on a
+/// node (what `noded` allows on a whole node).
+const MAX_TENANT_TEMPLATES: usize = 4096;
 
 /// Checks a node's status: it must be the node it should be, and every
 /// field within what a node can report.
@@ -227,10 +244,19 @@ pub fn check_status(status: NodeStatus, name: &str) -> Result<Load, String> {
             || templates.iter().any(|o| o.name == t.name)
             || t.memory_limit_bytes
                 .is_some_and(|m| m == 0 || m > MAX_SANDBOX_MEMORY)
+            || t.tenants.len() > MAX_TENANT_TEMPLATES
+            || t.tenants.iter().any(|own| !valid_name(&own.tenant))
         {
             return Err("a malformed template".into());
         }
         templates.push(Template {
+            // Without a pid, the process is ending.
+            tenants: t
+                .tenants
+                .into_iter()
+                .filter(|own| own.pid.is_some())
+                .map(|own| own.tenant)
+                .collect(),
             name: t.name,
             ready: t.ready,
             tenant: t.tenant,
@@ -526,7 +552,8 @@ impl Nodes {
             if state.health.reach != Reach::Up || load.draining {
                 continue;
             }
-            ready_somewhere |= t.ready;
+            let ready = t.ready_for(tenant);
+            ready_somewhere |= ready;
             if tried.contains(&i) {
                 continue;
             }
@@ -534,7 +561,7 @@ impl Nodes {
             candidates.push(placement::Candidate {
                 node: i,
                 load: placement::load(load, extra),
-                fits: t.ready && placement::has_room(load, extra),
+                fits: ready && placement::has_room(load, extra),
             });
         }
         let Some(&chosen) = placement::order(candidates, rng).first() else {
@@ -579,7 +606,7 @@ impl Nodes {
                 if t.tenant.as_deref().is_some_and(|only| only != tenant) {
                     continue;
                 }
-                let ready = usable && t.ready;
+                let ready = usable && t.ready_for(tenant);
                 match out.iter_mut().find(|(name, _)| *name == t.name) {
                     Some((_, r)) => *r |= ready,
                     None => out.push((t.name.clone(), ready)),
@@ -755,6 +782,7 @@ mod tests {
                 ready: true,
                 tenant: None,
                 memory_limit_bytes: Some(100),
+                tenants: Vec::new(),
             }],
         }
     }
@@ -926,6 +954,7 @@ mod tests {
             ready: false,
             tenant: None,
             memory_limit_bytes: Some(300),
+            tenants: Vec::new(),
         });
         nodes.reported(0, now, a, true);
         let mut b = load(0, 4, 0, 100);
@@ -950,6 +979,47 @@ mod tests {
         );
         assert_eq!(nodes.place("extra", "acme", &[]), Err(NoPlace::NotReady));
         assert_eq!(nodes.place("python", "acme", &[]), Ok(1), "tried anyway");
+    }
+
+    /// While a template's next spare starts, it is ready only for the
+    /// tenants that have a process of it of their own.
+    #[test]
+    fn a_tenant_with_its_own_process_needs_no_spare() {
+        let nodes = nodes(2);
+        let now = Instant::now();
+        // The emptier node has nothing ready for acme.
+        let mut empty = load(0, 4, 0, 100);
+        empty.templates[0].ready = false;
+        empty.templates[0].tenants = vec!["beta".into()];
+        nodes.reported(0, now, empty, true);
+        let mut own = load(2, 4, 0, 100);
+        own.templates[0].ready = false;
+        own.templates[0].tenants = vec!["acme".into()];
+        nodes.reported(1, now, own, true);
+        let ready = |tenant| nodes.templates(tenant)[0].1;
+        assert!(ready("acme") && ready("beta") && !ready("gamma"));
+        for _ in 0..20 {
+            assert_eq!(nodes.place("python", "acme", &[]), Ok(1));
+            nodes.done(1, false);
+        }
+        assert_eq!(nodes.place("python", "acme", &[0, 1]), Err(NoPlace::Full));
+        assert_eq!(nodes.place("python", "beta", &[]), Ok(0));
+        nodes.done(0, false);
+        assert_eq!(
+            nodes.place("python", "gamma", &[0, 1]),
+            Err(NoPlace::NotReady)
+        );
+        // A template for one tenant is not ready for another because of it.
+        let mut foreign = load(0, 4, 0, 100);
+        foreign.templates[0].tenant = Some("beta".into());
+        foreign.templates[0].tenants = vec!["acme".into()];
+        nodes.reported(0, Instant::now(), foreign.clone(), true);
+        nodes.reported(1, Instant::now(), foreign, true);
+        assert!(nodes.templates("acme").is_empty());
+        assert_eq!(
+            nodes.place("python", "acme", &[]),
+            Err(NoPlace::UnknownTemplate)
+        );
     }
 
     fn status() -> NodeStatus {
@@ -988,6 +1058,27 @@ mod tests {
             memory_limit_bytes: Some(1 << 20),
             tenants: Vec::new(),
         };
+        let own = |tenant: &str, pid| hellovm_control::types::TenantTemplate {
+            tenant: tenant.into(),
+            pid,
+            sandboxes: 1,
+        };
+        let mut s = status();
+        let mut shared = t("a");
+        shared.tenants = vec![own("acme", Some(7)), own("beta", None)];
+        s.templates = vec![shared];
+        let checked = check_status(s, "n0").unwrap();
+        assert_eq!(checked.templates[0].tenants, ["acme"], "beta's is ending");
+        for tenants in [
+            vec![own("../x", Some(7))],
+            vec![own("a", Some(7)); MAX_TENANT_TEMPLATES + 1],
+        ] {
+            let mut s = status();
+            let mut bad = t("a");
+            bad.tenants = tenants;
+            s.templates = vec![bad];
+            assert!(check_status(s, "n0").is_err());
+        }
         let mut s = status();
         s.cpus = MAX_CPUS + 1;
         assert!(check_status(s, "n0").is_err());

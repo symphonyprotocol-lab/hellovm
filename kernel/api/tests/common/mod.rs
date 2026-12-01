@@ -231,6 +231,11 @@ pub struct NodeProc {
 /// outgoing connections): below it, or above it on a host whose range
 /// starts low. Then nothing takes it between this check and the
 /// service's own `bind`, and never twice in this process.
+///
+/// The check is a connection that is refused, not a `bind`: another test
+/// may be starting a process, and until its `exec` that process holds a
+/// copy of every socket here. With a copy of a listener on the port, the
+/// port would still be in use after this closed it.
 pub fn free_port() -> u16 {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let range: Vec<u32> = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
@@ -263,7 +268,9 @@ pub fn free_port() -> u16 {
     for _ in 0..span {
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let port = (low + (base + n) % span) as u16;
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        let refused = std::net::TcpStream::connect(("127.0.0.1", port))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused);
+        if refused {
             return port;
         }
     }
