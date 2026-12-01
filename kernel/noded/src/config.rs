@@ -21,6 +21,7 @@
 //! ```
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -145,6 +146,14 @@ pub struct TemplateConfig {
     /// them (Flush+Reload). Only for tenants that trust each other.
     #[serde(default)]
     pub share_between_tenants: bool,
+    /// Map image files from the host's page cache instead of copying them
+    /// into every process. That saves memory, but whoever maps the same
+    /// file shares its pages. So it is only for a template with a `tenant`
+    /// or with `share_between_tenants`, and no template for others that
+    /// maps files may have an image directory in common with it
+    /// ([`Config::check_images`]).
+    #[serde(default)]
+    pub map_image_files: bool,
     /// For a template of one tenant: `best-effort` allows a host without
     /// Landlock.
     #[serde(default)]
@@ -271,6 +280,14 @@ impl Config {
                     t.name
                 ));
             }
+            if t.map_image_files && t.per_tenant() {
+                return Err(format!(
+                    "template {}: with map_image_files, tenants would share the pages of its \
+                     image files: give it a tenant, or share_between_tenants if they trust \
+                     each other",
+                    t.name
+                ));
+            }
             if t.max_processes < 8 || t.max_processes > MAX_PROCESSES {
                 return Err(format!(
                     "template {}: max_processes must be 8 to {}",
@@ -288,6 +305,36 @@ impl Config {
                     ));
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Checks that no two templates for different tenants map files from
+    /// the same image directory, or from one below the other, whatever
+    /// paths they are given by (a bind mount of the same directory, too).
+    /// It cannot see other ways to share a file: hard links, other bind
+    /// mounts, overlay layers, or something outside noded that uses it.
+    pub fn check_images(&self) -> Result<(), String> {
+        let mut seen: Vec<(&TemplateConfig, PathBuf, (u64, u64))> = Vec::new();
+        for t in self.templates.iter().filter(|t| t.map_image_files) {
+            let fail = |e| format!("template {}: root {}: {e}", t.name, t.root.display());
+            let root = t.root.canonicalize().map_err(fail)?;
+            // A bind mount of a directory is the same one by another path.
+            let meta = root.metadata().map_err(fail)?;
+            let id = (meta.dev(), meta.ino());
+            for (other, path, other_id) in &seen {
+                // (Two that are shared between tenants are for the same.)
+                let common = root.starts_with(path) || path.starts_with(&root) || id == *other_id;
+                if other.tenant != t.tenant && common {
+                    return Err(format!(
+                        "templates {} and {}: both have map_image_files, for different \
+                         tenants, and their images have files in common, so these tenants \
+                         would share their pages: use separate copies of the image",
+                        other.name, t.name
+                    ));
+                }
+            }
+            seen.push((t, root, id));
         }
         Ok(())
     }
@@ -356,6 +403,8 @@ mod tests {
             r#"{"name":"p","root":"/"},{"name":"p","root":"/"}"#,
             r#"{"name":"p","root":"/","tenant":"acme","share_between_tenants":true}"#,
             r#"{"name":"p","root":"/","share_between_tenants":true,"sandbox":"best-effort"}"#,
+            // Every tenant would map the same files.
+            r#"{"name":"p","root":"/","map_image_files":true}"#,
         ] {
             assert!(with(bad).is_err(), "{bad}");
         }
@@ -386,6 +435,13 @@ mod tests {
             (ok.max_tenant_templates, ok.template_idle_timeout),
             (32, 600)
         );
+        // Mapping image files is off, and only where it says whose they are
+        // can it be turned on.
+        assert!(!ok.templates[0].map_image_files && !one.templates[0].map_image_files);
+        for who in ["\"tenant\":\"acme\"", "\"share_between_tenants\":true"] {
+            let t = format!(r#"{{"name":"p","root":"/","map_image_files":true,{who}}}"#);
+            assert!(with(&t).unwrap().templates[0].map_image_files);
+        }
         let with_field = |field: &str| {
             let base = BASE.replace("TEMPLATES", r#"{"name":"p","root":"/"}"#);
             Config::parse(&base.replace("\"templates\"", &format!("{field},\"templates\"")))
@@ -398,5 +454,50 @@ mod tests {
         ] {
             assert!(with_field(bad).is_err(), "{bad}");
         }
+    }
+
+    /// However the directories are named, tenants do not map the same
+    /// image.
+    #[test]
+    fn tenants_do_not_map_files_of_the_same_image() {
+        let dir = std::env::temp_dir().join(format!(
+            "noded-images-{}-{}",
+            std::process::id(),
+            hellovm_control::unix_ms()
+        ));
+        for sub in ["a/below", "ab"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        std::os::unix::fs::symlink(dir.join("a"), dir.join("link")).unwrap();
+        let acme = r#""tenant":"acme","map_image_files":true"#;
+        let beta = r#""tenant":"beta","map_image_files":true"#;
+        let all = r#""share_between_tenants":true,"map_image_files":true"#;
+        let check = |first: (&str, &str), second: (&str, &str)| {
+            let template = |name, (root, rest): (&str, &str)| {
+                let root = dir.join(root);
+                format!(r#"{{"name":"{name}","root":"{}",{rest}}}"#, root.display())
+            };
+            let both = format!("{},{}", template("one", first), template("two", second));
+            with(&both).unwrap().check_images()
+        };
+        for root in ["a", "link", "a/../a/.", "a/below", "link/below", "."] {
+            for (first, second) in [(acme, beta), (acme, all), (all, beta)] {
+                let err = check(("a", first), (root, second)).unwrap_err();
+                assert!(err.contains("one and two"), "{root}: {err}");
+                assert!(check((root, first), ("a", second)).is_err(), "{root}");
+            }
+            // For the same tenants, or if only one maps files, it is fine.
+            check(("a", acme), (root, acme)).unwrap();
+            check(("a", all), (root, all)).unwrap();
+            for copied in [r#""tenant":"beta""#, r#""preload":[]"#] {
+                check(("a", acme), (root, copied)).unwrap();
+            }
+        }
+        // Not below, although the path starts with the same letters.
+        check(("a", acme), ("ab", beta)).unwrap();
+        // A directory that cannot be looked at cannot be checked.
+        let err = check(("ab", acme), ("missing", beta)).unwrap_err();
+        assert!(err.contains("template two"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

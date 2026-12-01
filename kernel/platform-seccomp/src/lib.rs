@@ -21,9 +21,11 @@
 //! task the core needs in a ptrace stop after all is converted (see
 //! `app`). `HELLOVM_SECCOMP_NOTIF=0` turns the fast path off.
 //!
-//! Unmodified image files are mapped from the host file instead of copied,
-//! at `execve` and when the app maps them (see `spawn`, "Image files mapped
-//! at run time"). `HELLOVM_SECCOMP_MAP_FILES=0` copies them all.
+//! Image files are copied into app memory. With
+//! `HELLOVM_SECCOMP_MAP_FILES=1`, unmodified ones are mapped from the host
+//! file instead, at `execve` and when the app maps them (see `spawn`,
+//! "Image files mapped at run time"). Sandboxes that map the same file
+//! share its pages, so it is off by default.
 //!
 //! Linux only; on other hosts this crate is empty.
 

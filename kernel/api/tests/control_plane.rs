@@ -81,8 +81,38 @@ fn snapshots(pid: i32) -> std::collections::BTreeSet<String> {
     found
 }
 
+/// The image files that the app processes below template process `pid`
+/// map (by path), and how many app processes were looked at. Only those
+/// that map the kernel's stub are app processes.
+fn image_files(pid: i32) -> (usize, std::collections::BTreeSet<String>) {
+    let (mut apps, mut found) = (0, std::collections::BTreeSet::new());
+    let mut stack = children(pid);
+    while let Some(pid) = stack.pop() {
+        stack.extend(children(pid));
+        let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default();
+        let names = || maps.lines().filter_map(|l| l.split_whitespace().nth(5));
+        // The kernel process maps its own program.
+        if !names().any(|n| n.starts_with("/memfd:hellovm-stub"))
+            || names().any(|n| n.ends_with("/hellovm"))
+        {
+            continue;
+        }
+        apps += 1;
+        let file = |n: &&str| n.starts_with('/') && !n.starts_with("/memfd:") && *n != "/dev/zero";
+        found.extend(names().filter(file).map(str::to_string));
+    }
+    (apps, found)
+}
+
+/// Starts a dynamically linked program in the sandbox that stays.
+fn leave_a_program_running(plane: &Plane, token: &str, id: &str) {
+    let run = "sleep 300 >/dev/null 2>&1 </dev/null & sleep 0.3";
+    assert_eq!(plane.sh(token, id, run)["exit_code"], 0);
+}
+
 /// By default no two tenants' sandboxes are made from the same template
-/// process, so they share no pages of its snapshot. A tenant's process
+/// process, so they share no pages of its snapshot, nor do they map image
+/// files, whatever noded's environment says. A tenant's process
 /// ends once it was without sandboxes for a while, and no other.
 #[test]
 fn each_tenant_has_a_template_of_its_own() {
@@ -126,6 +156,18 @@ fn each_tenant_has_a_template_of_its_own() {
         assert_eq!((ours.len(), theirs.len()), (1, 1));
         assert!(ours.is_disjoint(&theirs), "{ours:?} {theirs:?}");
         println!("snapshots: acme {ours:?}, beta {theirs:?}");
+    }
+    // Nor do they share image files, not even in a program started later.
+    for (token, id, pid) in [(ACME, &acme[0], acme_pid), (BETA, &beta, beta_pid)] {
+        let before = image_files(pid).0;
+        leave_a_program_running(&plane, token, id);
+        let (apps, files) = image_files(pid);
+        println!(
+            "{apps} app processes ({before} before) map {} image files",
+            files.len()
+        );
+        assert!(files.is_empty(), "{files:?}");
+        assert!(apps > before || (apps, before) == (0, 0), "{apps} {before}");
     }
     // The template processes count as memory in use, also the spare.
     eventually(
@@ -173,6 +215,33 @@ fn each_tenant_has_a_template_of_its_own() {
     );
 }
 
+/// A deleted sandbox is gone at once (`404`, not `410`), and no longer
+/// counts, however the node's lists of its sandboxes, asked for all the
+/// time here, overlap with the deletes.
+#[test]
+fn a_deleted_sandbox_is_gone_at_once() {
+    let Some(plane) = Plane::start(PlaneOptions {
+        acme_max: 1,
+        api_extra: json!({"reconcile_interval": 0.1}),
+        ..PlaneOptions::default()
+    }) else {
+        return;
+    };
+    for round in 0..150 {
+        // One at a time: the one before must not count any more.
+        let id = id_of(&plane.create(ACME, json!({})));
+        // At all points between two lists.
+        std::thread::sleep(Duration::from_millis(round * 7 % 100));
+        assert_eq!(plane.delete(ACME, &id), 204, "round {round}");
+        let r = plane.call(ACME, "GET", &format!("/v1/sandboxes/{id}"), b"");
+        assert_eq!(
+            (r.status, r.code().as_str()),
+            (404, "sandbox_not_found"),
+            "round {round}"
+        );
+    }
+}
+
 /// With as many tenants' templates as there may be, one without sandboxes
 /// makes room, and one with sandboxes never does.
 #[test]
@@ -209,11 +278,12 @@ fn a_template_in_use_never_makes_room() {
     assert_eq!(tenant_template(&now, "beta").unwrap().1, 1);
 }
 
-/// Only `share_between_tenants` makes one process serve several tenants.
+/// Only `share_between_tenants` makes one process serve several tenants,
+/// and only `map_image_files` has their processes map image files.
 #[test]
 fn a_template_can_be_shared_on_purpose() {
     let Some(plane) = Plane::start(PlaneOptions {
-        template_extra: json!({"share_between_tenants": true}),
+        template_extra: json!({"share_between_tenants": true, "map_image_files": true}),
         ..PlaneOptions::default()
     }) else {
         return;
@@ -225,6 +295,7 @@ fn a_template_can_be_shared_on_purpose() {
     for token in [ACME, BETA] {
         let id = id_of(&plane.create(token, json!({})));
         assert_eq!(plane.sh(token, &id, "echo hi")["stdout"], "hi\n");
+        leave_a_program_running(&plane, token, &id);
     }
     let python = plane.node_call("GET", "/v1/node").json()["templates"][0].clone();
     assert!(python["tenants"].as_array().unwrap().is_empty() && python["starts"] == 1);
@@ -232,6 +303,9 @@ fn a_template_can_be_shared_on_purpose() {
     assert_eq!(children(pid).len(), 2);
     let shared = snapshots(pid);
     assert!(shared.len() <= 1, "{shared:?}");
+    let (apps, files) = image_files(pid);
+    println!("{apps} app processes map {files:?}");
+    assert!(apps == 0 || !files.is_empty(), "nothing is mapped");
 }
 
 #[test]

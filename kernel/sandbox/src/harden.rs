@@ -374,7 +374,13 @@ fn install_seccomp(
             unsafe { libc::getpid() },
         ),
         (Platform::Seccomp, Some(profile)) => {
-            allowlist::entries(profile.stub_fd(), config.tcp_port.is_some(), config.warm)
+            let needs = allowlist::Needs {
+                tcp: config.tcp_port.is_some(),
+                warm: config.warm,
+                map_files: profile.map_files(),
+                add_fd: profile.add_fd(),
+            };
+            allowlist::entries(profile.stub_fd(), needs)
         }
         (Platform::Seccomp, None) => return Err("no host profile".into()),
     };

@@ -103,11 +103,24 @@ idle CPU wait for a busy one, and the control-plane limit tests failed
 with it on GitHub's 4-CPU x86_64 runners.
 
 **Memory of an app process.** The core lays out every address space
-itself, so a file the app maps is normally anonymous memory filled with
-the file's contents, paid for again by every process. On this platform
-unmodified image files are the exception: they are mapped from the host
-file (`MAP_PRIVATE`, the host's page cache, shared by every process until
-a page is written).
+itself, so a file the app maps is anonymous memory filled with the
+file's contents, paid for again by every process. That is the default,
+and it means that sandboxes share no pages of image files.
+
+With `HELLOVM_SECCOMP_MAP_FILES=1` in `hellovm`'s environment (no other
+value does it), this platform maps unmodified image files from the host
+file instead (`MAP_PRIVATE`, the host's page cache, shared by every
+process until a page is written). It saves a lot of memory (numbers
+below), but sandboxes that use the same image file then share its pages,
+as containers on one host do. That makes cache-timing attacks
+(Flush+Reload) on shared code possible between them, for example on a
+cryptographic library. So turn it on only for tenants that trust each
+other, or for one tenant whose image files no other sandbox maps (nor the
+host itself, for an image like `/`). Hard links, bind mounts and layers
+of an overlay can make two images share files. noded ignores its own
+environment here: it has a setting per template, `map_image_files` (see
+**Template processes and tenants**). The rest of this section is about
+this mode.
 
 - `execve` maps the executable and its program interpreter. Their files
   reach the new app process the way a warm clone's snapshot does: they
@@ -165,16 +178,15 @@ If the platform loses the app thread while it maps a file (it ended, or
 the platform killed it for a violation), the file is not copied instead:
 the sandbox ends with that error.
 
-`HELLOVM_SECCOMP_MAP_FILES=0` copies everything. One reason to set it:
-sandboxes that use the same image file share its pages, as containers on
-one host do, which makes cache-timing attacks (Flush+Reload) on shared
-code possible between them, for example on a cryptographic library.
+Only a kernel process that maps files may do what that takes: its
+allowlist has `fstatfs` then, and `ADDFD` if it can be relied on.
+Otherwise it has neither, and the host is not asked about `ADDFD`.
 
 RssAnon + RssShmem of one app process (what noded counts), in the dev
 container above (Debian bookworm, aarch64, release build).
-`hellovm/tests/file_maps.rs` prints the first two rows, with the same
-numbers for "only `execve` maps" and for copying everything (1,896 kB and
-11,004 kB):
+`hellovm/tests/file_maps.rs` prints the first two rows, and the same for
+copying everything, **the default** (1,896 kB for `sleep` and 11,004 kB
+for the held `python3`):
 
 | | only `execve` maps | `mmap` too |
 |---|---|---|
@@ -184,8 +196,8 @@ numbers for "only `execve` maps" and for copying everything (1,896 kB and
 | a busybox `sh` and 40 `sleep`s, all together | 68,716 kB | 4,236 kB |
 
 On GitHub's `ubuntu-latest` (Ubuntu 26.04, x86_64), from the same test in
-CI: `sleep` 6,416 kB and 1,284 kB (17,172 kB with everything copied), the
-held `python3` 9,792 kB and 3,112 kB (16,896 kB).
+CI: `sleep` 6,416 kB and 1,284 kB (17,172 kB with everything copied, the
+default), the held `python3` 9,792 kB and 3,112 kB (16,896 kB).
 
 The dev container's host has transparent huge pages set to `always`. Depending on the
 address layout, a run can get one 2 MiB huge page in its own anonymous
@@ -1639,7 +1651,7 @@ hellovm: debug: sandbox: resource limits: active (core 0, nofile 4096)
 hellovm: debug: sandbox: no_new_privs: active ()
 hellovm: debug: sandbox: Landlock: active (ABI 8: image read-only, no TCP, signals and abstract sockets scoped)
 hellovm: debug: sandbox: not dumpable: active ()
-hellovm: debug: sandbox: seccomp allowlist: active (62 syscalls, 313 instructions, 5 code ranges)
+hellovm: debug: sandbox: seccomp allowlist: active (61 syscalls, 310 instructions, 5 code ranges)
 ```
 
 *The seccomp allowlist.* App processes are forked from the kernel
@@ -1653,8 +1665,9 @@ the process if it is not on it; a syscall from anywhere else gets
 `SECCOMP_RET_TRACE`, which is what the app's own filter returns anyway
 (and in the kernel process, which nobody traces, `ENOSYS`). The platform
 reserves those code ranges in every app address space, so guest code
-never runs there. The allowlist (65 calls on aarch64, 3 of them for warm
-clones, see **Warm clones**) was measured with
+never runs there. The allowlist (65 calls on aarch64, 3 of them only for
+warm clones, see **Warm clones**, and `fstatfs` only where image files
+are mapped, which is off by default) was measured with
 `HELLOVM_SECCOMP_LEARN=FILE` (a test-hooks build), which records every
 syscall the kernel process makes and lets it continue, over the whole
 test suite (the control plane's included: templates running the sandbox
@@ -1677,8 +1690,9 @@ or `PTRACE_SEIZE`), `openat` read-only without `O_CREAT`, `mmap` and
 `tgkill` and `pidfd_send_signal` only the signals the platform sends,
 `prctl`, `ioctl` and `fcntl` only the operations used (`ioctl`: the
 terminal ones, and on seccomp listeners receiving, answering, the
-synchronous-wake-up flag and `SECCOMP_IOCTL_NOTIF_ADDFD`, which opens an
-image file in a waiting app thread for one injected `mmap`), `seccomp`
+synchronous-wake-up flag and, only where image files are mapped at run
+time, `SECCOMP_IOCTL_NOTIF_ADDFD`, which opens an image file in a waiting
+app thread for one injected `mmap`), `seccomp`
 only `SECCOMP_SET_MODE_FILTER` with or without a listener, `socketpair`
 only Unix datagram pairs and `sendmsg` and `recvmsg` only the flags of the
 listener's hand-over (a new app process sends K its listener over a pair
@@ -3015,11 +3029,28 @@ process serves two tenants:
   sandboxes are stopped first, except spares and the single processes of
   the last two kinds in the table.
 
-This covers template snapshots only. Sandboxes of different tenants whose
-templates use the same image files still share those files' pages,
-because the seccomp platform maps image files by default (see **Memory of
-an app process**). `HELLOVM_SECCOMP_MAP_FILES=0` in noded's environment
-turns that off.
+Nor do tenants share the pages of image files on the seccomp platform:
+they are copied into every process. That takes more memory than mapping
+them (see **Memory of an app process** for the numbers), and it counts
+towards `memory_limit_mb` and `max_memory_mb`.
+`"map_image_files": true` has a template map them instead. noded tells
+each template which it is, whatever noded's own environment says, and
+refuses to start where tenants would share pages that way:
+
+- The template must have a `tenant` or `share_between_tenants`.
+  Otherwise, all its tenants would map the same files.
+- If two templates with `map_image_files` are for different tenants, or
+  only one of them is shared between tenants, their `root` directories
+  must be separate: not the same, and neither inside the other. noded
+  compares the directories themselves, so it sees through symlinks and
+  bind mounts of the same directory.
+
+noded cannot see other ways for images to have files in common: hard
+links, other bind mounts (of a directory inside one image as the other's
+`root`, say), overlay layers, or something other than noded that uses the
+same files. With
+`map_image_files`, make sure there are none. (Reflinked copies are fine:
+each has its own page cache.)
 
 *Egress.* `noded` passes `--egress` to every template, and gives each
 clone a sandbox id for the proxy: the first 64 bits of the sandbox id,

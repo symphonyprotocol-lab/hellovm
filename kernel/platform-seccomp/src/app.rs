@@ -57,7 +57,8 @@
 //! # Image files mapped at run time
 //!
 //! The app's `mmap` of a file is a notified call. If the core wants the
-//! image file itself mapped ([`Platform::map_file`]), the platform opens
+//! image file itself mapped ([`Platform::map_file`]; only with
+//! [`profile::MAP_FILES_ENV`], off by default), the platform opens
 //! it in the waiting task (`Listener::add_fd`), converts the task, injects
 //! `mmap` and `close`, and kills the task if the `close` did not work.
 //! `spawn` has the argument why this is safe ("Image files mapped at run
@@ -188,7 +189,8 @@ pub struct SeccompPlatform {
     snapshots: Option<Snapshots>,
     /// Whether new app processes get the notification fast path.
     notify: bool,
-    /// Whether image files are mapped at all (or copied).
+    /// Whether image files are mapped at all (off by default, see
+    /// [`profile::MAP_FILES_ENV`]) or copied.
     map_files: bool,
     /// Whether the host can be relied on to open a file in a notified
     /// task ([`crate::probe`]). Without it, the `mmap` of a file stays a
@@ -256,7 +258,7 @@ impl SeccompPlatform {
             nr_close: number(Sysno::Close),
             snapshots: None,
             notify: std::env::var_os("HELLOVM_SECCOMP_NOTIF").is_none_or(|v| v != "0"),
-            map_files: std::env::var_os("HELLOVM_SECCOMP_MAP_FILES").is_none_or(|v| v != "0"),
+            map_files: profile.map_files(),
             add_fd: profile.add_fd(),
             listeners: HashMap::new(),
             ready: Vec::new(),
@@ -1700,6 +1702,16 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// A platform that maps image files where the host can, whatever the
+    /// environment says.
+    fn mapping_platform() -> SeccompPlatform {
+        static ADD_FD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let mut p = SeccompPlatform::new().unwrap();
+        p.map_files = true;
+        p.add_fd = *ADD_FD.get_or_init(crate::probe::add_fd_is_reliable);
+        p
+    }
+
     /// Starts `t` at the code of [`syscall_then_spin`] (at `addr`) with a
     /// call `mmap(0, 0, 0, flags, 5, 0)`, waits for it, and returns the
     /// address of the loop after it.
@@ -1759,7 +1771,7 @@ mod tests {
     fn an_image_file_is_mapped_into_a_running_process() {
         let page = sys::page_size();
         let (file, contents) = image_file("run-time-map", 3);
-        let mut p = SeccompPlatform::new().unwrap();
+        let mut p = mapping_platform();
         let t = p.spawn().unwrap();
         let code = 0x2000_0000;
         let spin = syscall_then_spin(&mut p, t, code);
@@ -1806,7 +1818,7 @@ mod tests {
     #[test]
     fn a_file_that_cannot_be_mapped_leaves_no_fd() {
         let page = sys::page_size();
-        let mut p = SeccompPlatform::new().unwrap();
+        let mut p = mapping_platform();
         let t = p.spawn().unwrap();
         let spin = start_mmap(&mut p, t, 0x2000_0000, MAP_PRIVATE);
         let (file, _) = image_file("bad-map", 1);
@@ -1840,7 +1852,7 @@ mod tests {
         let (file, contents) = image_file("signal-map", 1);
         let (mut mapped, mut refused) = (0, 0);
         for round in 0..60 {
-            let mut p = SeccompPlatform::new().unwrap();
+            let mut p = mapping_platform();
             let t = p.spawn().unwrap();
             let spin = start_mmap(&mut p, t, 0x2000_0000, MAP_PRIVATE);
             p.interrupt(t).unwrap();
@@ -1876,7 +1888,7 @@ mod tests {
     fn a_signal_after_the_fd_is_open_changes_nothing() {
         let page = sys::page_size();
         let (file, contents) = image_file("late-signal-map", 1);
-        let mut p = SeccompPlatform::new().unwrap();
+        let mut p = mapping_platform();
         let t = p.spawn().unwrap();
         let spin = start_mmap(&mut p, t, 0x2000_0000, MAP_PRIVATE);
         let fd = p.hand_over(t, &file).unwrap();
@@ -1899,7 +1911,7 @@ mod tests {
     /// that there is never one is broken, so the task must not run again.
     #[test]
     fn a_task_with_an_fd_open_is_killed() {
-        let mut p = SeccompPlatform::new().unwrap();
+        let mut p = mapping_platform();
         let t = p.spawn().unwrap();
         start_mmap(&mut p, t, 0x2000_0000, MAP_PRIVATE);
         let (file, _) = image_file("second-fd", 1);
@@ -1921,7 +1933,7 @@ mod tests {
         let page = sys::page_size();
         let (file, _) = image_file("traced-map", 1);
         for case in ["no notifications", "off", "unreliable", "at the stub"] {
-            let mut p = SeccompPlatform::new().unwrap();
+            let mut p = mapping_platform();
             match case {
                 "no notifications" => p.set_fast_path(false),
                 "off" => p.map_files = false,
@@ -1959,7 +1971,7 @@ mod tests {
         let page = sys::page_size();
         let (file, contents) = image_file("execve-only", 1);
         let (other, _) = image_file("execve-only-other", 1);
-        let mut p = SeccompPlatform::new().unwrap();
+        let mut p = mapping_platform();
         p.add_fd = false;
         assert!(p.maps_files(None));
         let t = p.spawn_with_files(&[&file]).unwrap();
@@ -1986,8 +1998,12 @@ mod tests {
     /// notification (the probe's own never has one).
     #[test]
     fn the_probe_changes_nothing() {
-        let mut p = SeccompPlatform::new().unwrap();
-        assert_eq!(p.add_fd, profile::host_profile().unwrap().add_fd());
+        let p = SeccompPlatform::new().unwrap();
+        let profile = profile::host_profile().unwrap();
+        assert_eq!(p.map_files, profile.map_files());
+        assert_eq!(p.add_fd, profile.add_fd());
+        assert!(p.map_files || !p.add_fd, "not asked for nothing");
+        let mut p = mapping_platform();
         let t = p.spawn().unwrap();
         let spin = start_mmap(&mut p, t, 0x2000_0000, MAP_PRIVATE);
         let listener = p.tasks[&t].listener.clone().unwrap();
@@ -2015,7 +2031,7 @@ mod tests {
     fn signals_are_blocked_only_while_an_fd_is_opened() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let (file, _) = image_file("masked", 1);
-        let mut p = SeccompPlatform::new().unwrap();
+        let mut p = mapping_platform();
         let t = p.spawn().unwrap();
         start_mmap(&mut p, t, 0x2000_0000, MAP_PRIVATE);
         let listener = p.tasks[&t].listener.clone().unwrap();
@@ -2643,7 +2659,7 @@ mod tests {
         let (file, contents) = image_file("again-map", 1);
         let addr = 0x3000_0000;
         for round in 0..20 {
-            let mut p = SeccompPlatform::new().unwrap();
+            let mut p = mapping_platform();
             let t = p.spawn().unwrap();
             let spin = start_mmap(&mut p, t, 0x2000_0000, MAP_PRIVATE);
             let open = round % 2 == 0;

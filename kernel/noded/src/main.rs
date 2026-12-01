@@ -50,6 +50,9 @@ fn run(config_path: &str) -> Result<(), String> {
 
     let text = std::fs::read_to_string(config_path).map_err(|e| format!("{config_path}: {e}"))?;
     let config = Config::parse(&text).map_err(|e| format!("{config_path}: {e}"))?;
+    config
+        .check_images()
+        .map_err(|e| format!("{config_path}: {e}"))?;
     let token = config.token()?;
     if let Some((stats, _)) = config.egress_stats()? {
         // Every kernel process sees the egress socket's directory.

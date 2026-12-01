@@ -73,9 +73,32 @@ const PTRACE_REQUESTS: [c_int; 8] = [
     PTRACE_SETREGSET as c_int,
 ];
 
-/// The allowlist. `stub_fd` is the only fd `execveat` may execute;
-/// `tcp` also allows `AF_INET` sockets (the `--splice-to` test hook).
-pub fn entries(stub_fd: i32, tcp: bool, warm: bool) -> Vec<Entry> {
+/// What only some sandboxes on the seccomp platform need. The others'
+/// kernel processes may not do it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Needs {
+    /// `AF_INET` sockets (the `--splice-to` test hook).
+    pub tcp: bool,
+    /// Serving warm clones (`hellovm --template`).
+    pub warm: bool,
+    /// Mapping image files (off by default).
+    pub map_files: bool,
+    /// Mapping them at run time too, with `ADDFD`.
+    pub add_fd: bool,
+}
+
+/// The allowlist. `stub_fd` is the only fd `execveat` may execute.
+pub fn entries(stub_fd: i32, needs: Needs) -> Vec<Entry> {
+    let Needs {
+        tcp,
+        warm,
+        map_files,
+        add_fd,
+    } = needs;
+    let mut ioctls = [TERMINAL_IOCTLS.as_slice(), SECCOMP_NOTIF_IOCTLS.as_slice()].concat();
+    if add_fd {
+        ioctls.push(SECCOMP_IOCTL_NOTIF_ADDFD);
+    }
     let mut domains = vec![AF_UNIX];
     if tcp {
         domains.push(AF_INET);
@@ -107,15 +130,10 @@ pub fn entries(stub_fd: i32, tcp: bool, warm: bool) -> Vec<Entry> {
         allow(SYS_ppoll),
         checked(SYS_fcntl, vec![one_of(1, &fcntls)]),
         // Terminals, and the listeners of the app processes' seccomp
-        // filters (receiving and answering notifications, and opening an
-        // image file in a task that waits for an answer).
-        checked(
-            SYS_ioctl,
-            vec![Check::OneOf(
-                1,
-                [TERMINAL_IOCTLS.as_slice(), SECCOMP_NOTIF_IOCTLS.as_slice()].concat(),
-            )],
-        ),
+        // filters (receiving and answering notifications and, where image
+        // files are mapped at run time, opening one in a task that waits
+        // for an answer).
+        checked(SYS_ioctl, vec![Check::OneOf(1, ioctls)]),
         // The image directory, walked from its fd (`ImageDir`): read-only
         // opens, never creating or writing anything.
         checked(
@@ -129,8 +147,6 @@ pub fn entries(stub_fd: i32, tcp: bool, warm: bool) -> Vec<Entry> {
         // glibc 2.43 (Ubuntu 26.04) fstat; older ones use newfstatat.
         allow(SYS_fstat),
         allow(SYS_statx),
-        // Whether an image file to be mapped is on a noexec mount.
-        allow(SYS_fstatfs),
         allow(SYS_readlinkat),
         allow(SYS_getdents64),
         // Memory, never executable.
@@ -239,6 +255,11 @@ pub fn entries(stub_fd: i32, tcp: bool, warm: bool) -> Vec<Entry> {
     ];
     #[cfg(target_arch = "x86_64")]
     list.push(allow(SYS_poll));
+    if map_files {
+        // Whether an image file may be mapped: not from a noexec mount or
+        // hugetlbfs.
+        list.push(allow(SYS_fstatfs));
+    }
     if warm {
         // Warm clones (`hellovm --template`) only: the template accepts
         // requests on its control socket (bound before the hardening) and
@@ -274,11 +295,15 @@ pub const KVM_VCPU_IOCTLS: [u32; 4] = [
 const KVM_KICK_SIGNAL: c_int = SIGURG;
 
 /// The `ioctl`s on a seccomp listener (`linux/seccomp.h`, the same
-/// numbers on every architecture): `SECCOMP_IOCTL_NOTIF_RECV`
-/// (`_IOWR('!', 0, struct seccomp_notif)`), `SECCOMP_IOCTL_NOTIF_SEND`
-/// (`_IOWR('!', 1, struct seccomp_notif_resp)`),
-/// `SECCOMP_IOCTL_NOTIF_ADDFD` (`_IOW('!', 3, struct seccomp_notif_addfd)`)
+/// numbers on every architecture) that every kernel process makes:
+/// `SECCOMP_IOCTL_NOTIF_RECV` (`_IOWR('!', 0, struct seccomp_notif)`),
+/// `SECCOMP_IOCTL_NOTIF_SEND` (`_IOWR('!', 1, struct seccomp_notif_resp)`)
 /// and `SECCOMP_IOCTL_NOTIF_SET_FLAGS` (`_IOW('!', 4, __u64)`).
+pub const SECCOMP_NOTIF_IOCTLS: [u32; 3] = [0xc050_2100, 0xc018_2101, 0x4008_2104];
+
+/// `SECCOMP_IOCTL_NOTIF_ADDFD` (`_IOW('!', 3, struct
+/// seccomp_notif_addfd)`), only for kernel processes that map image files
+/// at run time ([`Needs::add_fd`]).
 ///
 /// `ADDFD` opens one of K's fds in an app process that waits on that
 /// listener. K does that with image files only, for the length of one
@@ -287,7 +312,7 @@ const KVM_KICK_SIGNAL: c_int = SIGURG;
 /// over K can already give an app process every fd K has, by forking it,
 /// and make a traced process that holds the listener make this `ioctl`.
 /// The entry only lets K make it directly.
-pub const SECCOMP_NOTIF_IOCTLS: [u32; 4] = [0xc050_2100, 0xc018_2101, 0x4018_2103, 0x4008_2104];
+pub const SECCOMP_IOCTL_NOTIF_ADDFD: u32 = 0x4018_2103;
 
 /// The terminal `ioctl`s both lists allow on any fd.
 const TERMINAL_IOCTLS: [u32; 6] = [
@@ -450,6 +475,8 @@ fn checked_any(nr: c_long, groups: Vec<Vec<Check>>) -> Entry {
 
 #[cfg(test)]
 mod tests {
+    use super::{Needs, SECCOMP_IOCTL_NOTIF_ADDFD, SECCOMP_NOTIF_IOCTLS};
+
     /// The KVM list: one rule per syscall, and none of what only app
     /// processes need.
     #[test]
@@ -562,8 +589,14 @@ mod tests {
 
     #[test]
     fn every_syscall_has_one_rule() {
-        for (tcp, warm) in [(false, false), (true, false), (false, true), (true, true)] {
-            let entries = super::entries(5, tcp, warm);
+        for bits in 0..16 {
+            let needs = Needs {
+                tcp: bits & 1 != 0,
+                warm: bits & 2 != 0,
+                map_files: bits & 4 != 0,
+                add_fd: bits & 8 != 0,
+            };
+            let entries = super::entries(5, needs);
             let mut nrs: Vec<u32> = entries.iter().map(|e| e.nr).collect();
             nrs.sort_unstable();
             nrs.dedup();
@@ -582,16 +615,19 @@ mod tests {
             SYS_landlock_create_ruleset,
             SYS_landlock_restrict_self,
         ];
-        let has = |warm: bool, nr: c_long| {
-            super::entries(5, true, warm)
-                .iter()
-                .any(|e| e.nr == nr as u32)
+        let entries = |warm: bool| {
+            let needs = Needs {
+                warm,
+                ..Needs::default()
+            };
+            super::entries(5, needs)
         };
+        let has = |warm: bool, nr: c_long| entries(warm).iter().any(|e| e.nr == nr as u32);
         for nr in only {
             assert!(has(true, nr) && !has(false, nr), "syscall {nr}");
         }
         let seals = |warm: bool| {
-            super::entries(5, false, warm).iter().any(|e| {
+            entries(warm).iter().any(|e| {
                 e.nr == SYS_fcntl as u32
                     && matches!(&e.rule, Rule::Checked(checks) if checks.iter().any(
                         |c| matches!(c, Check::OneOf(1, v) if v.contains(&(F_ADD_SEALS as u32)))
@@ -599,6 +635,36 @@ mod tests {
             })
         };
         assert!(seals(true) && !seals(false));
+    }
+
+    /// What mapping image files takes (off by default) is refused to a
+    /// kernel process that does not do it.
+    #[test]
+    fn only_sandboxes_that_map_files_may_do_what_it_takes() {
+        use crate::filter::{self, tests::data, Judge};
+        let arch = crate::harden::audit_arch();
+        for (map_files, add_fd) in [(false, false), (true, false), (true, true)] {
+            let needs = Needs {
+                map_files,
+                add_fd,
+                ..Needs::default()
+            };
+            let entries = super::entries(5, needs);
+            let code = [0x10_0000..0x20_0000, 0x40_0000..0x50_0000];
+            let prog = filter::build(arch, &code, Judge::Allowlist(&entries)).unwrap();
+            let allowed = |nr: libc::c_long, args| {
+                let action = crate::bpf::run(&prog, &data(arch, nr as u32, 0x18_0000, args));
+                assert!(
+                    [filter::SECCOMP_RET_ALLOW, filter::SECCOMP_RET_KILL_PROCESS].contains(&action),
+                    "{action:#x}"
+                );
+                action == filter::SECCOMP_RET_ALLOW
+            };
+            let ioctl = |request: u32| allowed(libc::SYS_ioctl, [7, request.into(), 0, 0, 0, 0]);
+            assert_eq!(allowed(libc::SYS_fstatfs, [7, 0, 0, 0, 0, 0]), map_files);
+            assert_eq!(ioctl(SECCOMP_IOCTL_NOTIF_ADDFD), add_fd);
+            assert!(SECCOMP_NOTIF_IOCTLS.into_iter().all(ioctl));
+        }
     }
 
     /// With `HELLOVM_SECCOMP_LEARNED_KVM=FILE`, a recording made by
@@ -706,8 +772,15 @@ mod tests {
         let code = [0x10_0000..0x20_0000, 0x40_0000..0x50_0000];
         // The stub fd does not matter: the measuring filter lets `execveat`
         // through without recording it. `tcp`: the `--splice-to` tests;
-        // `warm`: the template tests.
-        let entries = super::entries(3, true, true);
+        // `warm`: the template tests; `map_files` and `add_fd`: the tests
+        // that turn the mapping of files on.
+        let needs = Needs {
+            tcp: true,
+            warm: true,
+            map_files: true,
+            add_fd: true,
+        };
+        let entries = super::entries(3, needs);
         let prog = filter::build(arch, &code, Judge::Allowlist(&entries)).unwrap();
         let mut refused = Vec::new();
         for call in &calls {

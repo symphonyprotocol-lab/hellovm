@@ -73,16 +73,17 @@ pub trait Store: Send + Sync {
     fn get(&self, id: &SandboxId) -> Option<Record>;
     /// Forgets a sandbox that ended; it stays among the ended ones.
     fn remove(&self, id: &SandboxId) -> Option<Record>;
-    /// Forgets a sandbox its tenant deleted: nobody needs telling why it
-    /// is gone.
+    /// Forgets a sandbox its tenant deleted, also if it was found to have
+    /// ended meanwhile: nobody needs telling why it is gone.
     fn forget(&self, id: &SandboxId);
     /// A sandbox that ended not long ago ([`ENDED`] are remembered): its
     /// node can still say why.
     fn ended(&self, id: &SandboxId) -> Option<Record>;
     fn of_tenant(&self, tenant: &str) -> Vec<Record>;
     /// Makes the records of `node` what it reported at `asked` (records
-    /// inserted after that are kept: the node's list predates them).
-    /// Sandboxes with a delete to do are left out.
+    /// inserted after that are kept, and those removed after that do not
+    /// come back: the node's list predates both). Sandboxes with a delete
+    /// to do are left out.
     fn replace_node(&self, node: &str, asked: Instant, records: Vec<Record>);
     /// Its tenant deleted a sandbox whose node does not answer: it no
     /// longer counts or is listed, and is deleted on the node later.
@@ -103,6 +104,11 @@ pub trait Store: Send + Sync {
 /// Ended sandboxes remembered.
 pub const ENDED: usize = 4096;
 
+/// Removed sandboxes remembered, so that a node's list from before does not
+/// bring them back. It only has to cover those removed while a node answers
+/// one such request.
+const REMOVED: usize = 16384;
+
 #[derive(Default)]
 struct Inner {
     records: HashMap<SandboxId, (Record, Instant)>,
@@ -110,6 +116,9 @@ struct Inner {
     pending: HashMap<String, (usize, u64)>,
     /// Oldest first.
     ended: VecDeque<Record>,
+    /// When sandboxes were last removed from `records` or `deletes`,
+    /// oldest first.
+    removed: VecDeque<(SandboxId, Instant)>,
     /// Deletes to do on nodes that did not answer.
     deletes: HashMap<SandboxId, Record>,
 }
@@ -131,6 +140,13 @@ impl Inner {
             self.ended.pop_front();
         }
         self.ended.push_back(record);
+    }
+
+    fn removed_now(&mut self, id: &SandboxId) {
+        if self.removed.len() >= REMOVED {
+            self.removed.pop_front();
+        }
+        self.removed.push_back((*id, Instant::now()));
     }
 }
 
@@ -196,12 +212,17 @@ impl Store for MemoryStore {
     fn remove(&self, id: &SandboxId) -> Option<Record> {
         let mut inner = self.lock();
         let (record, _) = inner.records.remove(id)?;
+        inner.removed_now(id);
         inner.end(record.clone());
         Some(record)
     }
 
     fn forget(&self, id: &SandboxId) {
-        self.lock().records.remove(id);
+        let mut inner = self.lock();
+        inner.records.remove(id);
+        inner.ended.retain(|r| r.id != *id);
+        // Also if it was not there: a list may still have it.
+        inner.removed_now(id);
     }
 
     fn ended(&self, id: &SandboxId) -> Option<Record> {
@@ -238,8 +259,15 @@ impl Store for MemoryStore {
                 inner.end(record);
             }
         }
+        let removed_since: std::collections::HashSet<SandboxId> = inner
+            .removed
+            .iter()
+            .rev()
+            .take_while(|(_, at)| *at >= asked)
+            .map(|(id, _)| *id)
+            .collect();
         for record in records.into_iter().filter(|r| r.node == node) {
-            if inner.deletes.contains_key(&record.id) {
+            if inner.deletes.contains_key(&record.id) || removed_since.contains(&record.id) {
                 continue;
             }
             inner.records.entry(record.id).or_insert((record, asked));
@@ -276,7 +304,9 @@ impl Store for MemoryStore {
     }
 
     fn delete_done(&self, id: &SandboxId) {
-        self.lock().deletes.remove(id);
+        let mut inner = self.lock();
+        inner.deletes.remove(id);
+        inner.removed_now(id);
     }
 
     fn held(&self, tenant: &str) -> (usize, u64) {
@@ -373,5 +403,61 @@ mod tests {
         assert!(store.get(&newer.id).is_some(), "created after the question");
         assert!(store.get(&other_node.id).is_some(), "another node's");
         assert_eq!(store.get(&reported.id), Some(reported));
+    }
+
+    /// A node's list that was asked for before a sandbox was removed here
+    /// may still have it. That does not bring it back (and count it, and
+    /// ask its node, which says that it ended). A list asked for later is
+    /// believed.
+    #[test]
+    fn a_list_from_before_the_end_brings_nothing_back() {
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(2));
+        type End = fn(&MemoryStore, &SandboxId);
+        let ends: [(&str, End); 3] = [
+            ("deleted", |store, id| store.forget(id)),
+            ("ended", |store, id| assert!(store.remove(id).is_some())),
+            ("deleted later", |store, id| {
+                assert!(store.delete_later(id).is_some());
+                store.delete_done(id);
+            }),
+        ];
+        for (how, end) in ends {
+            let store = MemoryStore::default();
+            let (r, other) = (record("a", "n"), record("a", "n"));
+            store.insert(r.clone());
+            store.insert(other.clone());
+            pause();
+            let asked = Instant::now();
+            pause();
+            end(&store, &r.id);
+            store.replace_node("n", asked, vec![r.clone(), other.clone()]);
+            assert_eq!(store.get(&r.id), None, "{how}");
+            assert_eq!(store.held("a"), (1, 100), "{how}");
+            assert_eq!(store.ended(&r.id).is_some(), how == "ended", "{how}");
+            assert!(store.get(&other.id).is_some(), "{how}");
+            pause();
+            store.replace_node("n", Instant::now(), vec![r.clone(), other]);
+            assert_eq!(store.get(&r.id), Some(r), "{how}: it is there after all");
+        }
+    }
+
+    /// While a delete is under way, a node's list may no longer have the
+    /// sandbox, or a request may be told that it ended. Once it is
+    /// deleted, nobody needs telling why it is gone.
+    #[test]
+    fn a_deleted_sandbox_is_not_among_the_ended() {
+        let store = MemoryStore::default();
+        let (listed, told) = (record("a", "n"), record("a", "n"));
+        store.insert(listed.clone());
+        store.insert(told.clone());
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        store.remove(&told.id);
+        store.replace_node("n", Instant::now(), Vec::new());
+        for r in [&listed, &told] {
+            assert!(store.ended(&r.id).is_some());
+            store.forget(&r.id);
+            assert_eq!(store.ended(&r.id), None);
+            assert_eq!(store.get(&r.id), None);
+        }
     }
 }

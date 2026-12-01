@@ -13,12 +13,16 @@
 //!   at an address the filter would take for the kernel's own code.
 //! * The top of the user address space, so that a new app process can be
 //!   emptied with two `munmap`s without reading its `/proc/<pid>/maps`.
-//! * Whether the host's `ADDFD` can be relied on ([`crate::probe`]). To
-//!   find out, the kernel process needs a child that runs unconfined.
+//! * Whether image files are mapped at all ([`MAP_FILES_ENV`]), and if so
+//!   whether the host's `ADDFD` can be relied on ([`crate::probe`]). To
+//!   find that out, the kernel process needs a child that runs unconfined.
+//!   The platform and the kernel process's own allowlist both go by what
+//!   is said here: what mapping takes is only allowed where it is used.
 //!
 //! Nothing here is read again later: a confined kernel process cannot open
 //! `/proc`, and does not need to.
 
+use std::ffi::OsStr;
 use std::io;
 use std::ops::Range;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -36,7 +40,19 @@ pub struct HostProfile {
     stub: OwnedFd,
     code: Vec<Range<u64>>,
     task_size: u64,
+    map_files: bool,
     add_fd: bool,
+}
+
+/// The environment variable that turns the mapping of image files on (if
+/// it is `1`). Off by default: sandboxes that map the same file share its
+/// pages, see `spawn`, "Image files mapped at run time".
+pub const MAP_FILES_ENV: &str = "HELLOVM_SECCOMP_MAP_FILES";
+
+/// Whether this value of [`MAP_FILES_ENV`] turns it on. Nothing but `1`
+/// does.
+fn turns_on(value: Option<&OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
 }
 
 static PROFILE: OnceLock<Result<HostProfile, String>> = OnceLock::new();
@@ -62,11 +78,13 @@ impl HostProfile {
         let (code, highest) = parse_maps(&maps)?;
         let local = 0u8;
         let task_size = task_size(highest.max(&local as *const u8 as u64));
+        let map_files = turns_on(std::env::var_os(MAP_FILES_ENV).as_deref());
         Ok(HostProfile {
             stub,
             code,
             task_size,
-            add_fd: probe::add_fd_is_reliable(),
+            map_files,
+            add_fd: map_files && probe::add_fd_is_reliable(),
         })
     }
 
@@ -85,8 +103,14 @@ impl HostProfile {
         self.task_size
     }
 
-    /// Whether the host can be relied on to open a file in a task that
-    /// waits for a notification ([`crate::probe`]).
+    /// Whether image files are mapped, not copied.
+    pub fn map_files(&self) -> bool {
+        self.map_files
+    }
+
+    /// Whether they are also mapped at run time: the host can be relied on
+    /// to open a file in a task that waits for a notification
+    /// ([`crate::probe`]).
     pub fn add_fd(&self) -> bool {
         self.add_fd
     }
@@ -166,6 +190,17 @@ pub fn outside_stub(page_size: u64, task_size: u64) -> [(u64, u64); 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mapping files shares their pages between sandboxes, so only a plain
+    /// yes turns it on.
+    #[test]
+    fn only_1_turns_the_mapping_of_files_on() {
+        assert!(turns_on(Some(OsStr::new("1"))));
+        assert!(!turns_on(None));
+        for value in ["", "0", "01", "1 ", "true", "yes", "2"] {
+            assert!(!turns_on(Some(OsStr::new(value))), "{value:?}");
+        }
+    }
 
     #[test]
     fn parses_maps_and_merges_adjacent_code() {
