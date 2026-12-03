@@ -208,27 +208,47 @@ pub struct Mm {
     brk: GuestAddr,
 }
 
-fn platform_failed<E: std::fmt::Display>(what: &str) -> impl FnOnce(E) -> Errno + '_ {
-    move |err| {
-        log::warn!("{what} failed on the platform: {err}");
-        Errno(ENOMEM)
-    }
-}
-
-/// Why [`Mm::mmap_image`] did not map a file.
+/// Why a change to the app's memory failed. It does not turn into an
+/// [`Errno`] by itself, so that no syscall takes a lost task for an
+/// operation that failed.
 #[derive(Debug)]
-pub enum MapImageError {
-    /// For the app: there is something wrong with its arguments, or no
-    /// room.
+pub enum MmError {
+    /// For the app: there is something wrong with its arguments, there is
+    /// no room, or the platform failed.
     Errno(Errno),
-    /// The task is lost ([`PlatformError::task_lost`]), so there is nobody
-    /// to copy the file for. The sandbox ends with this error.
+    /// The task is lost ([`PlatformError::task_lost`]), and nothing more
+    /// was done with it. If it is the calling thread's, the sandbox ends
+    /// with this error.
     Lost(PlatformError),
 }
 
-impl From<Errno> for MapImageError {
+pub type MmResult<T> = Result<T, MmError>;
+
+impl MmError {
+    /// The error for the app, when the task is not the one it runs on:
+    /// `execve` loads the program into a new task.
+    pub fn errno(&self) -> Errno {
+        match self {
+            MmError::Errno(errno) => *errno,
+            MmError::Lost(_) => Errno(ENOMEM),
+        }
+    }
+}
+
+impl From<Errno> for MmError {
     fn from(errno: Errno) -> Self {
-        MapImageError::Errno(errno)
+        MmError::Errno(errno)
+    }
+}
+
+fn platform_failed(what: &str) -> impl FnOnce(PlatformError) -> MmError + '_ {
+    move |err| {
+        log::warn!("{what} failed on the platform: {err}");
+        if err.task_lost() {
+            MmError::Lost(err)
+        } else {
+            MmError::Errno(Errno(ENOMEM))
+        }
     }
 }
 
@@ -295,10 +315,10 @@ impl Mm {
         len: u64,
         prot: Prot,
         kind: VmaKind,
-    ) -> SysResult<()> {
+    ) -> MmResult<()> {
         let end = addr.checked_add(len).ok_or(Errno(ENOMEM))?;
         if !self.in_bounds(addr, end) || self.vmas.touches_reserved(addr, end) {
-            return Err(Errno(ENOMEM));
+            return Err(Errno(ENOMEM).into());
         }
         let sharing = if kind == VmaKind::Shared {
             Sharing::Shared
@@ -319,7 +339,7 @@ impl Mm {
     }
 
     /// Maps the main thread's stack and returns its top.
-    pub fn map_stack<P: AddressSpace + ?Sized>(&mut self, space: &mut P) -> SysResult<GuestAddr> {
+    pub fn map_stack<P: AddressSpace + ?Sized>(&mut self, space: &mut P) -> MmResult<GuestAddr> {
         let bottom = self.stack_top - STACK_SIZE;
         self.map_fixed(space, bottom, STACK_SIZE, Prot::RW, VmaKind::Stack)?;
         Ok(self.stack_top)
@@ -359,29 +379,35 @@ impl Mm {
     }
 
     /// `brk(2)`: returns the new break, or the old one if it cannot move.
-    pub fn brk<P: AddressSpace + ?Sized>(&mut self, space: &mut P, new: GuestAddr) -> GuestAddr {
+    /// Fails only if the task is lost.
+    pub fn brk<P: AddressSpace + ?Sized>(
+        &mut self,
+        space: &mut P,
+        new: GuestAddr,
+    ) -> Result<GuestAddr, PlatformError> {
         if new < self.brk_start {
-            return self.brk;
+            return Ok(self.brk);
         }
         let (Some(old_end), Some(new_end)) = (self.page_up(self.brk), self.page_up(new)) else {
-            return self.brk;
+            return Ok(self.brk);
         };
-        if new_end > old_end {
+        let changed = if new_end > old_end {
             if new_end > self.mmap_top || !self.vmas.is_free(old_end, new_end) {
-                return self.brk;
+                return Ok(self.brk);
             }
             let len = new_end - old_end;
-            if self
-                .map_fixed(space, old_end, len, Prot::RW, VmaKind::Heap)
-                .is_err()
-            {
-                return self.brk;
-            }
-        } else if new_end < old_end && self.unmap_range(space, new_end, old_end).is_err() {
-            return self.brk;
+            self.map_fixed(space, old_end, len, Prot::RW, VmaKind::Heap)
+        } else if new_end < old_end {
+            self.unmap_range(space, new_end, old_end)
+        } else {
+            Ok(())
+        };
+        match changed {
+            Ok(()) => self.brk = new,
+            Err(MmError::Errno(_)) => {}
+            Err(MmError::Lost(err)) => return Err(err),
         }
-        self.brk = new;
-        self.brk
+        Ok(self.brk)
     }
 
     /// `mmap(2)`. `contents` holds the file data of a file-backed mapping
@@ -395,7 +421,7 @@ impl Mm {
         prot: u64,
         flags: u64,
         contents: Option<&[u8]>,
-    ) -> SysResult<GuestAddr> {
+    ) -> MmResult<GuestAddr> {
         let (addr, len, prot) = self.place(addr, len, prot, flags)?;
         match contents {
             None => {
@@ -429,13 +455,13 @@ impl Mm {
         flags: u64,
         (file, offset, whole): (&File, u64, u64),
         tail: &[u8],
-    ) -> Result<Option<GuestAddr>, MapImageError> {
+    ) -> MmResult<Option<GuestAddr>> {
         let (addr, len, prot) = self.place(addr, len, prot, flags)?;
         debug_assert!(whole > 0 && whole <= len && whole.is_multiple_of(self.page_size));
         // First: it only works on a task nothing was done to yet.
         if let Err(err) = space.map_file(addr, whole, prot, file, offset) {
             if err.task_lost() {
-                return Err(MapImageError::Lost(err));
+                return Err(MmError::Lost(err));
             }
             log::debug!("mapping {addr:#x}+{whole:#x} from an image file failed: {err}");
             return Ok(None);
@@ -449,8 +475,7 @@ impl Mm {
         });
         if whole < len {
             if let Err(err) = self.map_copy(space, addr + whole, len - whole, prot, tail) {
-                let _ = self.unmap_range(space, addr, addr + len);
-                return Err(err.into());
+                return Err(self.clean_up(space, addr, len, err));
             }
             // One mapping for the app.
             self.vmas.insert(Vma {
@@ -472,13 +497,12 @@ impl Mm {
         len: u64,
         prot: Prot,
         data: &[u8],
-    ) -> SysResult<()> {
+    ) -> MmResult<()> {
         self.map_fixed(space, addr, len, Prot::RW, VmaKind::File)?;
         let data = &data[..data.len().min(len as usize)];
         if let Err(err) = space.write(addr, data) {
-            log::warn!("filling a file mapping failed: {err}");
-            let _ = self.unmap_range(space, addr, addr + len);
-            return Err(Errno(ENOMEM));
+            let err = platform_failed("filling a file mapping")(err);
+            return Err(self.clean_up(space, addr, len, err));
         }
         if prot != Prot::RW {
             space
@@ -487,6 +511,25 @@ impl Mm {
             self.vmas.set_prot(addr, addr + len, prot);
         }
         Ok(())
+    }
+
+    /// Unmaps `addr..addr + len` after `err`, as far as that works, and
+    /// returns the error to report: `err`, unless the task is only lost
+    /// now. One that `err` says is lost is left alone.
+    fn clean_up<P: AddressSpace + ?Sized>(
+        &mut self,
+        space: &mut P,
+        addr: GuestAddr,
+        len: u64,
+        err: MmError,
+    ) -> MmError {
+        if let MmError::Lost(_) = err {
+            return err;
+        }
+        match self.unmap_range(space, addr, addr + len) {
+            Err(lost @ MmError::Lost(_)) => lost,
+            _ => err,
+        }
     }
 
     /// Checks the arguments of `mmap(2)` and chooses the address: where
@@ -536,7 +579,7 @@ impl Mm {
         space: &mut P,
         start: GuestAddr,
         end: GuestAddr,
-    ) -> SysResult<()> {
+    ) -> MmResult<()> {
         for vma in self.vmas.overlapping(start, end) {
             if vma.kind == VmaKind::Reserved {
                 continue;
@@ -554,9 +597,9 @@ impl Mm {
         space: &mut P,
         addr: GuestAddr,
         len: u64,
-    ) -> SysResult<()> {
+    ) -> MmResult<()> {
         if !addr.is_multiple_of(self.page_size) || len == 0 {
-            return Err(Errno(EINVAL));
+            return Err(Errno(EINVAL).into());
         }
         let len = self.page_up(len).ok_or(Errno(EINVAL))?;
         let end = addr.checked_add(len).ok_or(Errno(EINVAL))?;
@@ -570,9 +613,9 @@ impl Mm {
         addr: GuestAddr,
         len: u64,
         prot: u64,
-    ) -> SysResult<()> {
+    ) -> MmResult<()> {
         if !addr.is_multiple_of(self.page_size) || prot & !(Prot::ALL.0 as u64 | PROT_GROWS) != 0 {
-            return Err(Errno(EINVAL));
+            return Err(Errno(EINVAL).into());
         }
         let prot = Prot((prot & Prot::ALL.0 as u64) as u32);
         let len = self.page_up(len).ok_or(Errno(ENOMEM))?;
@@ -581,7 +624,7 @@ impl Mm {
         }
         let end = addr.checked_add(len).ok_or(Errno(ENOMEM))?;
         if !self.vmas.is_fully_mapped(addr, end) || self.vmas.touches_reserved(addr, end) {
-            return Err(Errno(ENOMEM));
+            return Err(Errno(ENOMEM).into());
         }
         space
             .protect(addr, len, prot)
@@ -599,21 +642,21 @@ impl Mm {
         new_len: u64,
         flags: u64,
         new_addr: GuestAddr,
-    ) -> SysResult<GuestAddr> {
+    ) -> MmResult<GuestAddr> {
         if !old.is_multiple_of(self.page_size)
             || flags & !(MREMAP_MAYMOVE | MREMAP_FIXED) != 0
             || (flags & MREMAP_FIXED != 0 && flags & MREMAP_MAYMOVE == 0)
         {
-            return Err(Errno(EINVAL));
+            return Err(Errno(EINVAL).into());
         }
         let old_len = self.page_up(old_len).ok_or(Errno(EINVAL))?;
         let new_len = self.page_up(new_len).ok_or(Errno(EINVAL))?;
         if old_len == 0 || new_len == 0 {
-            return Err(Errno(EINVAL));
+            return Err(Errno(EINVAL).into());
         }
         let old_end = old.checked_add(old_len).ok_or(Errno(EFAULT))?;
         if !self.vmas.is_fully_mapped(old, old_end) || self.vmas.touches_reserved(old, old_end) {
-            return Err(Errno(EFAULT));
+            return Err(Errno(EFAULT).into());
         }
         let first = *self.vmas.find(old).expect("mapped");
         let fixed = flags & MREMAP_FIXED != 0;
@@ -629,17 +672,17 @@ impl Mm {
                 return Ok(old);
             }
             if flags & MREMAP_MAYMOVE == 0 {
-                return Err(Errno(ENOMEM));
+                return Err(Errno(ENOMEM).into());
             }
         }
         // Move: new mapping, copy, drop the old one.
         let target = if fixed {
             let end = new_addr.checked_add(new_len).ok_or(Errno(EINVAL))?;
             if !new_addr.is_multiple_of(self.page_size) || (new_addr < old_end && end > old) {
-                return Err(Errno(EINVAL));
+                return Err(Errno(EINVAL).into());
             }
             if !self.in_bounds(new_addr, end) || self.vmas.touches_reserved(new_addr, end) {
-                return Err(Errno(ENOMEM));
+                return Err(Errno(ENOMEM).into());
             }
             new_addr
         } else {
@@ -707,6 +750,14 @@ crate::snap_struct!(Mm {
 mod tests {
     use super::*;
     use crate::testutil::MockApp;
+
+    /// What the app gets. [`MockApp`] never loses a task.
+    fn for_app<T>(result: MmResult<T>) -> SysResult<T> {
+        result.map_err(|err| match err {
+            MmError::Errno(errno) => errno,
+            MmError::Lost(err) => panic!("{err}"),
+        })
+    }
 
     fn vma(start: u64, end: u64, prot: Prot) -> Vma {
         Vma {
@@ -806,9 +857,12 @@ mod tests {
         app.write(a + 0x2fff, b"x").unwrap();
         mm.mprotect(&mut app, a, 0x1000, 1).unwrap();
         assert!(app.write(a, b"x").is_err());
-        assert_eq!(mm.mprotect(&mut app, a, 0x1000, 0x10), Err(Errno(EINVAL)));
         assert_eq!(
-            mm.mprotect(&mut app, a + 0x3000, 0x1000, 1),
+            for_app(mm.mprotect(&mut app, a, 0x1000, 0x10)),
+            Err(Errno(EINVAL))
+        );
+        assert_eq!(
+            for_app(mm.mprotect(&mut app, a + 0x3000, 0x1000, 1)),
             Err(Errno(ENOMEM))
         );
         mm.munmap(&mut app, a + 0x1000, 0x1000).unwrap();
@@ -822,7 +876,10 @@ mod tests {
         );
         // Unmapping holes is fine.
         mm.munmap(&mut app, a, 0x10_0000).unwrap();
-        assert_eq!(mm.munmap(&mut app, a + 1, 0x1000), Err(Errno(EINVAL)));
+        assert_eq!(
+            for_app(mm.munmap(&mut app, a + 1, 0x1000)),
+            Err(Errno(EINVAL))
+        );
         // A second mapping goes below the first.
         let b = mm
             .mmap(&mut app, 0, 0x1000, 3, MAP_PRIVATE | MAP_ANONYMOUS, None)
@@ -843,7 +900,7 @@ mod tests {
         assert_eq!(a, 0x4000_0000);
         app.write(a, b"old").unwrap();
         assert_eq!(
-            mm.mmap(&mut app, a, 0x1000, 3, flags | MAP_FIXED_NOREPLACE, None),
+            for_app(mm.mmap(&mut app, a, 0x1000, 3, flags | MAP_FIXED_NOREPLACE, None)),
             Err(Errno(EEXIST))
         );
         // MAP_FIXED replaces with zeroed memory.
@@ -854,7 +911,7 @@ mod tests {
         assert_eq!(buf, [0; 3]);
         let reserved = app.reserved();
         assert_eq!(
-            mm.mmap(&mut app, reserved, 0x1000, 3, flags | MAP_FIXED, None),
+            for_app(mm.mmap(&mut app, reserved, 0x1000, 3, flags | MAP_FIXED, None)),
             Err(Errno(ENOMEM))
         );
         // munmap silently skips the reserved range; mprotect refuses it.
@@ -871,7 +928,7 @@ mod tests {
         mm.munmap(&mut app, reserved - 0x1000, 0x3_0000).unwrap();
         assert!(!app.is_mapped(reserved - 0x1000));
         assert_eq!(
-            mm.mprotect(&mut app, reserved, 0x1000, 3),
+            for_app(mm.mprotect(&mut app, reserved, 0x1000, 3)),
             Err(Errno(ENOMEM))
         );
         // A hint is honoured when free.
@@ -880,11 +937,11 @@ mod tests {
             .unwrap();
         assert_eq!(h, 0x5000_0000);
         assert_eq!(
-            mm.mmap(&mut app, 0, 0x1000, 3, MAP_ANONYMOUS, None),
+            for_app(mm.mmap(&mut app, 0, 0x1000, 3, MAP_ANONYMOUS, None)),
             Err(Errno(EINVAL))
         );
         assert_eq!(
-            mm.mmap(&mut app, 0x1000, 0x1000, 3, flags | MAP_FIXED, None),
+            for_app(mm.mmap(&mut app, 0x1000, 0x1000, 3, flags | MAP_FIXED, None)),
             Err(Errno(ENOMEM)),
             "below min_addr"
         );
@@ -907,19 +964,19 @@ mod tests {
     fn brk_grows_and_shrinks() {
         let (mut mm, mut app) = setup();
         mm.set_brk_start(0x60_0100);
-        assert_eq!(mm.brk(&mut app, 0), 0x60_0100);
-        assert_eq!(mm.brk(&mut app, 0x60_2000), 0x60_2000);
+        assert_eq!(mm.brk(&mut app, 0).unwrap(), 0x60_0100);
+        assert_eq!(mm.brk(&mut app, 0x60_2000).unwrap(), 0x60_2000);
         app.write(0x60_1fff, b"x").unwrap();
         // The first page was never mapped by brk (it is the image's).
         assert!(!app.is_mapped(0x60_0000));
-        assert_eq!(mm.brk(&mut app, 0x60_0200), 0x60_0200);
+        assert_eq!(mm.brk(&mut app, 0x60_0200).unwrap(), 0x60_0200);
         assert!(!app.is_mapped(0x60_1000));
-        assert_eq!(mm.brk(&mut app, 0x10), 0x60_0200);
+        assert_eq!(mm.brk(&mut app, 0x10).unwrap(), 0x60_0200);
         // Cannot grow into another mapping.
         let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
         mm.mmap(&mut app, 0x70_0000, 0x1000, 3, flags, None)
             .unwrap();
-        assert_eq!(mm.brk(&mut app, 0x80_0000), 0x60_0200);
+        assert_eq!(mm.brk(&mut app, 0x80_0000).unwrap(), 0x60_0200);
     }
 
     #[test]
@@ -929,15 +986,15 @@ mod tests {
         let a = 0x4000_0000;
         mm.mmap(&mut app, a, 0x2000, 3, flags, None).unwrap();
         app.write(a, b"keep").unwrap();
-        assert_eq!(mm.mremap(&mut app, a, 0x2000, 0x1000, 0, 0), Ok(a));
+        assert_eq!(for_app(mm.mremap(&mut app, a, 0x2000, 0x1000, 0, 0)), Ok(a));
         assert!(!app.is_mapped(a + 0x1000));
-        assert_eq!(mm.mremap(&mut app, a, 0x1000, 0x3000, 0, 0), Ok(a));
+        assert_eq!(for_app(mm.mremap(&mut app, a, 0x1000, 0x3000, 0, 0)), Ok(a));
         app.write(a + 0x2fff, b"x").unwrap();
         // Blocked: needs MAYMOVE.
         mm.mmap(&mut app, a + 0x3000, 0x1000, 3, flags, None)
             .unwrap();
         assert_eq!(
-            mm.mremap(&mut app, a, 0x3000, 0x5000, 0, 0),
+            for_app(mm.mremap(&mut app, a, 0x3000, 0x5000, 0, 0)),
             Err(Errno(ENOMEM))
         );
         let b = mm
@@ -949,7 +1006,7 @@ mod tests {
         assert_eq!(&buf, b"keep");
         assert!(!app.is_mapped(a));
         assert_eq!(
-            mm.mremap(&mut app, a, 0x1000, 0x1000, 0, 0),
+            for_app(mm.mremap(&mut app, a, 0x1000, 0x1000, 0, 0)),
             Err(Errno(EFAULT))
         );
     }

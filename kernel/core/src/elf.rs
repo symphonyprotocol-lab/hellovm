@@ -521,7 +521,7 @@ pub fn build_stack<P: AddressSpace + AppMemory + ?Sized>(
     if strings_len as u64 > STACK_SIZE / 4 {
         return Err(Errno(E2BIG));
     }
-    let top = mm.map_stack(space)?;
+    let top = mm.map_stack(space).map_err(|err| err.errno())?;
 
     // The string area, low to high: AT_RANDOM bytes, the platform name,
     // argv strings, envp strings, the executable name, an 8-byte NULL.

@@ -1202,8 +1202,8 @@ mod tests {
         ENOSYS, ENOTDIR, EPIPE,
     };
     use crate::platform::Context;
-    use crate::signal::{SA_RESTORER, SA_SIGINFO, SIGCHLD, SIGPIPE, SIGUSR1};
-    use crate::testutil::{MockEntry, MockHost, MockPlatform};
+    use crate::signal::{SA_RESTORER, SA_SIGINFO, SIGCHLD, SIGPIPE, SIGSTOP, SIGTERM, SIGUSR1};
+    use crate::testutil::{MockEntry, MockFailure, MockHost, MockOp, MockPlatform};
 
     const SCRATCH: u64 = 0x7000_0000;
     const INIT: u64 = 1;
@@ -1605,76 +1605,303 @@ mod tests {
         }
     }
 
-    /// A task lost while its file is mapped is not a file to copy. The
-    /// sandbox ends with the platform's error, and nothing more is done
-    /// with the task.
-    #[test]
-    fn a_task_lost_while_mapping_a_file_ends_the_sandbox() {
-        let arch = Arch::Aarch64;
+    /// A syscall that changes memory, and platform calls that fail in it.
+    struct MemoryCase {
+        name: &'static str,
+        /// The syscalls before it.
+        before: Vec<Trap>,
+        syscall: Trap,
+        /// Whether the platform maps files.
+        maps_files: bool,
+        /// The platform calls that fail: each operation, and how many of
+        /// the task's calls of it work before that.
+        fails: Vec<(MockOp, usize)>,
+        /// What the syscall returns if none of them loses the task.
+        returns: i64,
+    }
+
+    /// Every platform call of the memory syscalls, and the calls that
+    /// clean up after another one failed.
+    fn memory_cases(arch: Arch) -> Vec<MemoryCase> {
+        use MockOp::*;
+        const A: u64 = 0x6000_0000;
+        const B: u64 = 0x6100_0000;
+        // The sample program ends there.
+        const BRK: u64 = 0x40_6000;
+        let enomem = -crate::errno::ENOMEM;
         let at_fdcwd = (-100i64) as u64;
-        let map = [
-            sc(arch, Sysno::Openat, &[at_fdcwd, SCRATCH, 0, 0]),
-            sc(arch, Sysno::Mmap, &[0, 0x1000, 1, 2, 3, 0]),
-            sc(arch, Sysno::ExitGroup, &[0]),
+        let call = |sysno, args: &[u64]| sc(arch, sysno, args);
+        let mut cases = Vec::new();
+        let mut add = |name, before: &[Trap], syscall, maps_files, returns, fails: &[&[_]]| {
+            for fails in fails {
+                cases.push(MemoryCase {
+                    name,
+                    before: before.to_vec(),
+                    syscall,
+                    maps_files,
+                    fails: fails.to_vec(),
+                    returns,
+                });
+            }
+        };
+
+        // Private anonymous memory at A, for reading and writing or
+        // without any access.
+        let anon = |prot| [call(Sysno::Mmap, &[A, 0x2000, prot, 0x32, u64::MAX, 0])];
+        let mmap = anon(3)[0];
+        add("mmap", &[], mmap, false, enomem, &[&[(Map, 0)]]);
+        let munmap = call(Sysno::Munmap, &[A, 0x1000]);
+        add("munmap", &anon(3), munmap, false, enomem, &[&[(Unmap, 0)]]);
+        let mprotect = call(Sysno::Mprotect, &[A, 0x1000, 1]);
+        let fails: &[&[_]] = &[&[(Protect, 0)]];
+        add("mprotect", &anon(3), mprotect, false, enomem, fails);
+        let shrink = call(Sysno::Mremap, &[A, 0x2000, 0x1000, 0, 0]);
+        let fails: &[&[_]] = &[&[(Unmap, 0)]];
+        add("mremap, shrink", &anon(3), shrink, false, enomem, fails);
+        let grow = call(Sysno::Mremap, &[A, 0x2000, 0x3000, 0, 0]);
+        let fails: &[&[_]] = &[&[(Map, 1)]];
+        add("mremap, grow", &anon(3), grow, false, enomem, fails);
+        let mv = call(Sysno::Mremap, &[A, 0x2000, 0x2000, 3, B]);
+        let fails: &[&[_]] = &[
+            &[(Map, 1)],
+            // To read the old pages.
+            &[(Protect, 0)],
+            &[(Read, 0)],
+            &[(Write, 0)],
+            &[(Protect, 1)],
+            &[(Unmap, 0)],
         ];
-        let host = || {
-            let mut host = host_with_prog(arch);
-            let image = host.image.as_mut().unwrap();
-            image.insert("bin/lib".into(), MockEntry::File(vec![7; 0x1000]));
-            host.hands_out_files = true;
-            host
+        add("mremap, move", &anon(0), mv, false, enomem, fails);
+
+        // `brk` returns the old break when it fails.
+        let grow = [call(Sysno::Brk, &[BRK + 0x2000])];
+        add("brk, grow", &[], grow[0], false, BRK as i64, &[&[(Map, 0)]]);
+        let shrink = call(Sysno::Brk, &[BRK + 0x1000]);
+        let old = BRK as i64 + 0x2000;
+        add("brk, shrink", &grow, shrink, false, old, &[&[(Unmap, 0)]]);
+
+        // A read-only mapping of a file: a page and a half.
+        let open = [call(Sysno::Openat, &[at_fdcwd, SCRATCH, 0, 0])];
+        let mmap = call(Sysno::Mmap, &[A, 0x2000, 1, 0x12, 3, 0]);
+        let fails: &[&[_]] = &[
+            &[(Map, 0)],
+            &[(Write, 0)],
+            &[(Protect, 0)],
+            // Cleaning up.
+            &[(Write, 0), (Unmap, 0)],
+        ];
+        add("mmap, copy", &open, mmap, false, enomem, fails);
+        // Its whole page is mapped, the rest is copied.
+        let fails: &[&[_]] = &[
+            &[(Map, 0)],
+            &[(Write, 0)],
+            &[(Protect, 0)],
+            // Cleaning up: the rest, and then all of it.
+            &[(Map, 0), (Unmap, 0)],
+            &[(Write, 0), (Unmap, 0)],
+            &[(Write, 0), (Unmap, 1)],
+            &[(Write, 0), (Unmap, 0), (Unmap, 0)],
+            &[(Protect, 0), (Unmap, 0)],
+        ];
+        add("mmap, map and copy", &open, mmap, true, enomem, fails);
+        // The whole file is copied if it cannot be mapped.
+        let fails: &[&[_]] = &[&[(MapFile, 0)]];
+        add("mmap, map", &open, mmap, true, A as i64, fails);
+        let fails: &[&[_]] = &[&[(MapFile, 0), (Map, 0)], &[(MapFile, 0), (Write, 0)]];
+        add("mmap, copy instead", &open, mmap, true, enomem, fails);
+        cases
+    }
+
+    type MakeError = fn(String) -> PlatformError;
+
+    /// Runs `case` with the last of its failing calls failing with `error`
+    /// and the others in a way that does not lose the task. Without
+    /// `signal`, the only process makes the syscall. With it, a child
+    /// does, and its parent sends it that signal (`SIGUSR1` has a handler)
+    /// just before, so that it is pending when the syscall ends. The
+    /// parent then waits for the child to end or stop and exits. Returns
+    /// the task that made the syscall, too.
+    fn run_memory_case(
+        case: &MemoryCase,
+        error: MakeError,
+        signal: Option<u32>,
+    ) -> (Result<ExitStatus, KernelError>, MockPlatform, u64) {
+        let arch = Arch::Aarch64;
+        let act = SCRATCH + 0x100;
+        let exit = sc(arch, Sysno::ExitGroup, &[0]);
+        let mut script = case.before.clone();
+        script.extend([case.syscall, exit]);
+        let (scripts, task) = match signal {
+            None => (vec![script], INIT),
+            Some(signal) => {
+                let mut init = vec![
+                    sc(arch, Sysno::RtSigaction, &[SIGUSR1 as u64, act, 0, 8]),
+                    sc(arch, Sysno::Clone, &[SIGCHLD as u64, 0, 0, 0, 0]),
+                ];
+                // The two take turns.
+                init.extend(case.before.iter().map(|_| sc(arch, Sysno::Getpid, &[])));
+                init.extend([
+                    sc(arch, Sysno::Kill, &[2, signal as u64]),
+                    sc(arch, Sysno::Wait4, &[2, 0, 2, 0]),
+                    exit,
+                ]);
+                (vec![init, script], 2)
+            }
         };
-        let check = |err, violation| {
-            let KernelError::Platform(err) = err else {
-                panic!("{err}");
-            };
-            assert!(err.task_lost());
-            assert_eq!(matches!(err, PlatformError::Violation(_)), violation);
-            let why = err.to_string();
-            assert!(why.ends_with(": lost while mapping a file"), "{why}");
-        };
-        type MakeError = fn(String) -> PlatformError;
+        let mut host = host_with_prog(arch);
+        let image = host.image.as_mut().unwrap();
+        image.insert("bin/lib".into(), MockEntry::File(vec![7; 0x1800]));
+        host.hands_out_files = true;
+        let mut plat = MockPlatform::with_scripts(arch, &host, scripts);
+        // The signal finds the child on its way into the syscall.
+        plat.ignore_interrupts = true;
+        let mut kernel = Kernel::new(host);
+        kernel
+            .exec(&mut plat, b"/bin/prog", &[b"prog".to_vec()], &[])
+            .unwrap();
+        let mem = plat.mem(INIT);
+        mem.poke(SCRATCH, &[0; 0x4000]);
+        mem.poke(SCRATCH, b"/bin/lib\0");
+        mem.poke(act, &action(0x40_1100, SA_RESTORER, 0x40_1200));
+        mem.maps_files = case.maps_files;
+        let last = case.fails.len() - 1;
+        let failures = case.fails.iter().enumerate();
+        plat.failures = failures
+            .map(|(i, &(op, after))| MockFailure {
+                task,
+                op,
+                after,
+                error: if i == last {
+                    error
+                } else {
+                    |why| std::io::Error::other(why).into()
+                },
+            })
+            .collect();
+        let result = kernel.run(&mut plat);
+        (result, plat, task)
+    }
+
+    /// When a memory syscall loses its task, the sandbox ends with the
+    /// error that says so, whatever the syscall does after a failure and
+    /// whatever signal is pending. A signal must not end (or stop) only
+    /// the process of that task: the others would carry on.
+    #[test]
+    fn a_task_lost_in_a_memory_syscall_ends_the_sandbox() {
         let errors: [(MakeError, bool); 2] = [
             (PlatformError::Violation, true),
             (PlatformError::AppGone, false),
         ];
-        for (error, violation) in errors {
-            // The only process.
-            let host_ = host();
-            let mut plat = MockPlatform::with_scripts(arch, &host_, vec![map.to_vec()]);
-            plat.map_file_loses_task = Some(error);
-            let mut kernel = Kernel::new(host_);
-            kernel
-                .exec(&mut plat, b"/bin/prog", &[b"prog".to_vec()], &[])
-                .unwrap();
-            plat.mem(INIT).poke(SCRATCH, b"/bin/lib\0");
-            plat.mem(INIT).maps_files = true;
-            check(kernel.run(&mut plat).unwrap_err(), violation);
-            assert_eq!(returns(&plat, INIT), [3]);
+        let mut wrong = Vec::new();
+        for case in memory_cases(Arch::Aarch64) {
+            for (error, violation) in errors {
+                for signal in [None, Some(SIGTERM), Some(SIGUSR1), Some(SIGSTOP)] {
+                    let (result, plat, task) = run_memory_case(&case, error, signal);
+                    assert!(plat.failures.is_empty(), "{}: {:?}", case.name, case.fails);
+                    let op = case.fails.last().unwrap().0;
+                    let ended = match &result {
+                        Err(KernelError::Platform(err)) => {
+                            matches!(err, PlatformError::Violation(_)) == violation
+                                && err.task_lost()
+                                && err.to_string().ends_with(&format!(": failed in {op:?}"))
+                        }
+                        _ => false,
+                    };
+                    // Neither the task nor its parent got any further.
+                    let calls = case.before.len();
+                    let stayed = returns(&plat, task).len() == calls
+                        && (signal.is_none() || returns(&plat, INIT).len() == calls + 3);
+                    if !ended || !stayed {
+                        wrong.push(format!(
+                            "{} {:?}, violation {violation}, signal {signal:?}: {result:?}",
+                            case.name, case.fails
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    }
 
-            // A child with a fatal signal pending. The signal must not end
-            // only the child: the first process would carry on.
-            let init = vec![
-                sc(arch, Sysno::Clone, &[17, 0, 0, 0, 0]),
-                sc(arch, Sysno::Getpid, &[]),
-                sc(arch, Sysno::Kill, &[2, 15]),
-                sc(arch, Sysno::Wait4, &[2, 0, 0, 0]),
-                sc(arch, Sysno::ExitGroup, &[0]),
-            ];
-            let host_ = host();
-            let mut plat = MockPlatform::with_scripts(arch, &host_, vec![init, map.to_vec()]);
-            plat.map_file_loses_task = Some(error);
-            // The signal finds the child on its way into the `mmap`.
-            plat.ignore_interrupts = true;
-            let mut kernel = Kernel::new(host_);
-            kernel
-                .exec(&mut plat, b"/bin/prog", &[b"prog".to_vec()], &[])
-                .unwrap();
-            plat.mem(INIT).poke(SCRATCH, b"/bin/lib\0");
-            plat.mem(INIT).maps_files = true;
-            check(kernel.run(&mut plat).unwrap_err(), violation);
-            assert_eq!(returns(&plat, 2), [3]);
-            assert_eq!(returns(&plat, INIT), [2, 1, 0]);
+    /// `execve` loads the program into a new task. Losing that one is
+    /// different: the caller is still there, so its `execve` fails and it
+    /// goes on. Whatever call loses the new task, it never runs.
+    #[test]
+    fn execve_fails_if_it_loses_the_new_task() {
+        let arch = Arch::Aarch64;
+        let text = vec![7; 0x2000];
+        let segment = crate::elf::tests::Seg {
+            vaddr: 0x40_0000,
+            offset: 0,
+            data: &text,
+            memsz: 0x2000,
+            flags: 5,
+        };
+        let prog = crate::elf::tests::build_elf(arch, 2, 0x40_1000, &[segment], None);
+        let errors: [MakeError; 2] = [PlatformError::Violation, PlatformError::AppGone];
+        let ops = [MockOp::Map, MockOp::MapFile, MockOp::Write, MockOp::Protect];
+        for (error, op) in errors.iter().flat_map(|e| ops.map(|op| (*e, op))) {
+            for after in 0.. {
+                let mut host = host_with_prog(arch);
+                let image = host.image.as_mut().unwrap();
+                image.insert("bin/new".into(), MockEntry::File(prog.clone()));
+                host.hands_out_files = true;
+                let caller = vec![
+                    sc(arch, Sysno::Execve, &[SCRATCH, 0, 0]),
+                    sc(arch, Sysno::Getpid, &[]),
+                    sc(arch, Sysno::ExitGroup, &[3]),
+                ];
+                let new = vec![sc(arch, Sysno::ExitGroup, &[4])];
+                let mut plat = MockPlatform::with_scripts(arch, &host, vec![caller, new]);
+                let mut kernel = Kernel::new(host);
+                kernel
+                    .exec(&mut plat, b"/bin/prog", &[b"prog".to_vec()], &[])
+                    .unwrap();
+                plat.mem(INIT).poke(SCRATCH, b"/bin/new\0");
+                plat.maps_files = true;
+                let task = 2;
+                plat.failures = vec![MockFailure {
+                    task,
+                    op,
+                    after,
+                    error,
+                }];
+                let status = kernel.run(&mut plat).unwrap();
+                if !plat.failures.is_empty() {
+                    // There were only `after` such calls.
+                    assert_eq!(status, ExitStatus::Exited(4));
+                    assert!(after > 0, "{op:?} is not used");
+                    break;
+                }
+                assert_eq!(status, ExitStatus::Exited(3), "{op:?} {after}");
+                assert_eq!(returns(&plat, INIT), [-crate::errno::ENOMEM, 1]);
+                assert!(plat.task(task).killed && plat.task(task).started.is_none());
+            }
+        }
+    }
+
+    /// Any other error is for the syscall to report, as before: the
+    /// process goes on, or a signal ends only that process.
+    #[test]
+    fn other_platform_errors_in_a_memory_syscall_are_its_result() {
+        let errors: [MakeError; 4] = [
+            |why| std::io::Error::other(why).into(),
+            |_| PlatformError::BadAddress { addr: 0, len: 0 },
+            |_| PlatformError::Unsupported("memory"),
+            PlatformError::NoResources,
+        ];
+        for case in memory_cases(Arch::Aarch64) {
+            for error in errors {
+                let (result, plat, task) = run_memory_case(&case, error, None);
+                assert_eq!(result.unwrap(), ExitStatus::Exited(0));
+                assert!(plat.failures.is_empty(), "{}: {:?}", case.name, case.fails);
+                let last = returns(&plat, task).last().copied();
+                assert_eq!(last, Some(case.returns), "{}: {:?}", case.name, case.fails);
+
+                let (result, plat, _) = run_memory_case(&case, error, Some(SIGTERM));
+                assert_eq!(result.unwrap(), ExitStatus::Exited(0));
+                assert_eq!(returns(&plat, INIT).last(), Some(&2), "wait4");
+            }
         }
     }
 

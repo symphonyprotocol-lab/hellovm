@@ -347,8 +347,15 @@ fn the_usage_log_records_what_ran_and_survives_a_restart() {
         return;
     };
     // The log's directory does not exist yet: the API serves anyway.
+    // The longest period there is: the default (a day) ends at midnight
+    // UTC, and a run across it would find acme's totals back at zero
+    // after the restart.
     let dir = plane.dir.join("usage");
-    plane.options.api_extra = json!({"metering": {"log": dir.join("usage"), "interval": 1}});
+    plane.options.api_extra = json!({"metering": {
+        "log": dir.join("usage"),
+        "interval": 1,
+        "period": 31_622_400,
+    }});
     plane.restart_api();
     let x = id_of(&plane.create(ACME, json!({})));
     let y = id_of(&plane.create(BETA, json!({})));
@@ -449,7 +456,10 @@ fn the_usage_log_records_what_ran_and_survives_a_restart() {
 
     // The API restarts mid-period: the totals are what the log says, and
     // what ran before is not counted again.
-    let acme_before = usage(&plane, ACME)["usage"].clone();
+    let acme_before = usage(&plane, ACME);
+    let acme_before_period = acme_before["period"].clone();
+    assert_eq!(acme_before_period["seconds"], 31_622_400);
+    let acme_before = acme_before["usage"].clone();
     let beta_before = usage(&plane, BETA)["usage"].clone();
     assert_eq!(
         acme_before["cpu_ms"].as_u64().unwrap(),
@@ -458,7 +468,12 @@ fn the_usage_log_records_what_ran_and_survives_a_restart() {
     );
     plane.restart_api();
     std::thread::sleep(Duration::from_millis(1500));
-    let acme_after = usage(&plane, ACME)["usage"].clone();
+    let acme_after = usage(&plane, ACME);
+    assert_eq!(
+        acme_after["period"], acme_before_period,
+        "a period ended during the test"
+    );
+    let acme_after = acme_after["usage"].clone();
     let beta_after = usage(&plane, BETA)["usage"].clone();
     for counter in [
         "cpu_ms",

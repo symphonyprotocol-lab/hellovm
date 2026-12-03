@@ -3,7 +3,7 @@
 
 use crate::errno::{Errno, SysResult, EINVAL, ENOMEM};
 use crate::host::Host;
-use crate::mm::{MapImageError, Mm, MAP_ANONYMOUS, MAP_PRIVATE, MAP_TYPE};
+use crate::mm::{Mm, MmError, MmResult, MAP_ANONYMOUS, MAP_PRIVATE, MAP_TYPE};
 use crate::platform::{GuestAddr, Platform, TaskMem};
 use crate::vfs::FileType;
 
@@ -17,9 +17,23 @@ impl<H: Host + ?Sized, P: Platform + ?Sized> Ctx<'_, H, P> {
         Ok((mm, TaskMem::new(self.plat, self.task)))
     }
 
+    /// The result of a change to this thread's memory. If it lost the
+    /// task, the sandbox ends ([`Ctx::lost`]).
+    fn mm_result<T>(&mut self, result: MmResult<T>) -> SysResult<T> {
+        result.map_err(|err| match err {
+            MmError::Errno(errno) => errno,
+            MmError::Lost(err) => {
+                self.lost = Some(err);
+                // Never seen by the app.
+                Errno(ENOMEM)
+            }
+        })
+    }
+
     pub fn sys_brk(&mut self, addr: GuestAddr) -> SysResult<u64> {
         let (mm, mut space) = self.mm_and_space()?;
-        Ok(mm.brk(&mut space, addr))
+        let brk = mm.brk(&mut space, addr).map_err(MmError::Lost);
+        self.mm_result(brk)
     }
 
     pub fn sys_mmap(
@@ -46,7 +60,8 @@ impl<H: Host + ?Sized, P: Platform + ?Sized> Ctx<'_, H, P> {
             None
         };
         let (mm, mut space) = self.mm_and_space()?;
-        mm.mmap(&mut space, addr, len, prot, flags, contents.as_deref())
+        let mapped = mm.mmap(&mut space, addr, len, prot, flags, contents.as_deref());
+        self.mm_result(mapped)
     }
 
     /// `mmap` of a file that can be mapped instead of copied: an image
@@ -102,25 +117,20 @@ impl<H: Host + ?Sized, P: Platform + ?Sized> Ctx<'_, H, P> {
         };
         let (mm, mut space) = self.mm_and_space()?;
         let source = (&host_file, offset, whole);
-        match mm.mmap_image(&mut space, addr, len, prot, flags, source, &tail) {
-            Ok(mapped) => Ok(mapped),
-            Err(MapImageError::Errno(errno)) => Err(errno),
-            Err(MapImageError::Lost(err)) => {
-                self.lost = Some(err);
-                // Never seen by the app.
-                Err(Errno(ENOMEM))
-            }
-        }
+        let mapped = mm.mmap_image(&mut space, addr, len, prot, flags, source, &tail);
+        self.mm_result(mapped)
     }
 
     pub fn sys_munmap(&mut self, addr: GuestAddr, len: u64) -> SysResult<u64> {
         let (mm, mut space) = self.mm_and_space()?;
-        mm.munmap(&mut space, addr, len).map(|()| 0)
+        let unmapped = mm.munmap(&mut space, addr, len);
+        self.mm_result(unmapped).map(|()| 0)
     }
 
     pub fn sys_mprotect(&mut self, addr: GuestAddr, len: u64, prot: u64) -> SysResult<u64> {
         let (mm, mut space) = self.mm_and_space()?;
-        mm.mprotect(&mut space, addr, len, prot).map(|()| 0)
+        let changed = mm.mprotect(&mut space, addr, len, prot);
+        self.mm_result(changed).map(|()| 0)
     }
 
     pub fn sys_mremap(
@@ -132,6 +142,7 @@ impl<H: Host + ?Sized, P: Platform + ?Sized> Ctx<'_, H, P> {
         new_addr: GuestAddr,
     ) -> SysResult<u64> {
         let (mm, mut space) = self.mm_and_space()?;
-        mm.mremap(&mut space, old, old_len, new_len, flags, new_addr)
+        let remapped = mm.mremap(&mut space, old, old_len, new_len, flags, new_addr);
+        self.mm_result(remapped)
     }
 }

@@ -285,6 +285,29 @@ pub struct MockTask {
     pub space: usize,
 }
 
+/// An operation of a [`MockPlatform`] on a task's memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MockOp {
+    Read,
+    Write,
+    Map,
+    MapFile,
+    Unmap,
+    Protect,
+}
+
+/// A call of a [`MockPlatform`] that fails.
+#[derive(Clone, Copy)]
+pub struct MockFailure {
+    pub task: TaskKey,
+    pub op: MockOp,
+    /// How many of the task's calls of `op` work before it.
+    pub after: usize,
+    /// Makes the error. If it means that the task is lost
+    /// ([`PlatformError::task_lost`]), the call also kills the task.
+    pub error: fn(String) -> PlatformError,
+}
+
 /// A platform whose tasks follow scripts. Each task created by `spawn` or
 /// `clone_task` takes the next script from [`MockPlatform::scripts`]; tasks
 /// run one trap at a time in FIFO order of resumption.
@@ -305,8 +328,9 @@ pub struct MockPlatform {
     /// What [`Platform::maps_files`] says for a task to be spawned. For a
     /// task there is, its [`MockApp::maps_files`] counts.
     pub maps_files: bool,
-    /// [`Platform::map_file`] kills the task and fails with this error.
-    pub map_file_loses_task: Option<fn(String) -> PlatformError>,
+    /// Calls that will fail. Of those with the same task and operation,
+    /// each counts its calls once the one before it has failed.
+    pub failures: Vec<MockFailure>,
 }
 
 impl MockPlatform {
@@ -322,7 +346,7 @@ impl MockPlatform {
             frozen: None,
             ignore_interrupts: false,
             maps_files: false,
-            map_file_loses_task: None,
+            failures: Vec::new(),
         }
     }
 
@@ -376,6 +400,25 @@ impl MockPlatform {
             Some(task) if !task.killed => Ok(task),
             _ => Err(PlatformError::AppGone(format!("no task {key}"))),
         }
+    }
+
+    /// Starts a call of `op` on a live task, which may have to fail
+    /// ([`MockPlatform::failures`]).
+    fn call(&mut self, key: TaskKey, op: MockOp) -> Result<(), PlatformError> {
+        self.live(key)?;
+        let next = |f: &MockFailure| f.task == key && f.op == op;
+        let Some(i) = self.failures.iter().position(next) else {
+            return Ok(());
+        };
+        if self.failures[i].after > 0 {
+            self.failures[i].after -= 1;
+            return Ok(());
+        }
+        let error = (self.failures.remove(i).error)(format!("failed in {op:?}"));
+        if error.task_lost() {
+            self.kill(key)?;
+        }
+        Err(error)
     }
 }
 
@@ -555,12 +598,12 @@ impl Platform for MockPlatform {
         addr: GuestAddr,
         buf: &mut [u8],
     ) -> Result<(), PlatformError> {
-        self.live(task)?;
+        self.call(task, MockOp::Read)?;
         self.mem(task).read(addr, buf)
     }
 
     fn write(&mut self, task: TaskKey, addr: GuestAddr, data: &[u8]) -> Result<(), PlatformError> {
-        self.live(task)?;
+        self.call(task, MockOp::Write)?;
         self.mem(task).write(addr, data)
     }
 
@@ -572,7 +615,7 @@ impl Platform for MockPlatform {
         prot: Prot,
         sharing: Sharing,
     ) -> Result<(), PlatformError> {
-        self.live(task)?;
+        self.call(task, MockOp::Map)?;
         self.mem(task).map(addr, len, prot, sharing)
     }
 
@@ -585,16 +628,12 @@ impl Platform for MockPlatform {
         file: &std::fs::File,
         offset: u64,
     ) -> Result<(), PlatformError> {
-        self.live(task)?;
-        if let Some(error) = self.map_file_loses_task {
-            self.kill(task)?;
-            return Err(error("lost while mapping a file".into()));
-        }
+        self.call(task, MockOp::MapFile)?;
         self.mem(task).map_file(addr, len, prot, file, offset)
     }
 
     fn unmap(&mut self, task: TaskKey, addr: GuestAddr, len: u64) -> Result<(), PlatformError> {
-        self.live(task)?;
+        self.call(task, MockOp::Unmap)?;
         self.mem(task).unmap(addr, len)
     }
 
@@ -605,7 +644,7 @@ impl Platform for MockPlatform {
         len: u64,
         prot: Prot,
     ) -> Result<(), PlatformError> {
-        self.live(task)?;
+        self.call(task, MockOp::Protect)?;
         self.mem(task).protect(addr, len, prot)
     }
 }

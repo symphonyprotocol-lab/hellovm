@@ -174,9 +174,13 @@ the `ioctl`. That is not enough by itself: pausing the container
 interrupts the `ioctl` too. `HELLOVM_LOG=debug` says when files are
 copied for this reason.
 
-If the platform loses the app thread while it maps a file (it ended, or
-the platform killed it for a violation), the file is not copied instead:
-the sandbox ends with that error.
+If the platform loses the calling app thread (it ended, or the platform
+killed it for a violation) while it maps a file, the file is not copied
+instead: the sandbox ends with that error, whatever signal is pending. So
+it does when that happens while a file is copied, or in any other change
+that `mmap`, `munmap`, `mprotect`, `mremap` or `brk` makes to the memory.
+`execve` loads the program into a new thread. If that one is lost, only
+the `execve` fails.
 
 Only a kernel process that maps files may do what that takes: its
 allowlist has `fstatfs` then, and `ADDFD` if it can be relied on.
